@@ -332,7 +332,8 @@ def _write_new_blob(db_path, sha: str, payload: bytes) -> None:
     # other users cannot walk to those bytes. chmod does not follow umask.
     os.chmod(path.parent.parent, 0o700)
     os.chmod(path.parent, 0o700)
-    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY
+    # Windows text mode rewrites LF as CRLF. O_BINARY is absent on POSIX.
+    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0)
     try:
         fd = os.open(str(path), flags, 0o444)
     except FileExistsError:
