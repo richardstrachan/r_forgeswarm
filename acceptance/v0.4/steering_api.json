@@ -1,0 +1,20 @@
+{
+  "version": "0.4",
+  "description": "Additive HTTP surface for ForgeSwarm v0.4. v0.2 and v0.3 routes stay. New routes use the same bearer and CSRF rules.",
+  "csrf": {
+    "mismatch_status": 403,
+    "mismatch_code": "CSRF_ORIGIN"
+  },
+  "endpoints": [
+    {"method": "GET", "path": "/api/routing", "auth": "none", "since": "0.4"},
+    {"method": "POST", "path": "/steer/routing", "auth": "steward", "since": "0.4"},
+    {"method": "POST", "path": "/steer/donor-pin-release", "auth": "steward", "since": "0.4"},
+    {"method": "GET", "path": "/steer/tier-history", "auth": "steward", "since": "0.4"},
+    {"method": "POST", "path": "/steer/donor-tier", "auth": "steward", "since": "0.3", "optional": ["pin_ttl_seconds"]}
+  ],
+  "dashboard": {
+    "path": "/",
+    "routing_url": "/api/routing",
+    "required_testids": ["routing", "routing-donor", "routing-scores", "routing-calibration", "routing-pin", "routing-cooldown", "routing-next", "steer-pin-release"]
+  }
+}

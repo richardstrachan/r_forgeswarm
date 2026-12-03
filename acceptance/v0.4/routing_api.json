@@ -1,0 +1,22 @@
+{
+  "version": "0.4",
+  "method": "GET",
+  "path": "/api/routing",
+  "auth": "none",
+  "top_level_keys": ["constants", "score_head", "dispatch_count", "donors"],
+  "constant_keys": ["window", "k_prior", "prior", "cooldown_seconds", "promote", "demote"],
+  "donor_keys": [
+    "agent_id",
+    "tier",
+    "tier_source",
+    "calibration",
+    "scores",
+    "tier_score",
+    "n_total",
+    "pin",
+    "cooldown_until",
+    "next_eval",
+    "next_dispatch"
+  ],
+  "notes": "Public like /api/state. No secrets, no Access-Control-* header. Donors sorted by agent_id."
+}
