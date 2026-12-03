@@ -594,6 +594,13 @@ def _host_has_port(entry: str) -> bool:
     return ":" in entry
 
 
+def _numeric_port(port: str) -> bool:
+    if not port.isdigit():
+        return False
+    number = int(port)
+    return 1 <= number <= 65535
+
+
 def host_allowed(host_header: str, entries: tuple[str, ...]) -> bool:
     if not host_header:
         return False
@@ -604,7 +611,10 @@ def host_allowed(host_header: str, entries: tuple[str, ...]) -> bool:
             if host_value == item:
                 return True
             continue
-        if host_value == item or host_value.startswith(item + ":"):
+        if host_value == item:
+            return True
+        prefix = item + ":"
+        if host_value.startswith(prefix) and _numeric_port(host_value[len(prefix):]):
             return True
     return False
 
@@ -1794,10 +1804,21 @@ class Federation:
     def _agent_federated(self, agent_id: Any) -> bool:
         if not isinstance(agent_id, str) or not agent_id:
             return False
-        row = self.store._conn.execute(
+        if self._donor_row(agent_id) is not None:
+            return True
+        # claim_task and _charge strip before they attribute the write. A padded
+        # id that is not itself a federation row must still require a signature
+        # when the stripped id belongs to a federated donor. _bind_agent stays
+        # byte-exact, so a signed donor who sends the padded form is AGENT_MISMATCH.
+        stripped = agent_id.strip()
+        if stripped and stripped != agent_id:
+            return self._donor_row(stripped) is not None
+        return False
+
+    def _donor_row(self, agent_id: str):
+        return self.store._conn.execute(
             "SELECT 1 FROM donor_federation WHERE agent_id=?", (agent_id,)
         ).fetchone()
-        return row is not None
 
     def _project_of(self, kwargs: dict[str, Any]) -> Optional[int]:
         if _is_int(kwargs.get("project_id")):

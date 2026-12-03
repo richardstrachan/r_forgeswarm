@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
+import sys
+from pathlib import Path
 
 from forgeswarm.federation import (
     GENESIS_HASH,
     bucket_step,
     derived_keys,
+    host_allowed,
     invite_digest,
     mint_lease,
     open_env,
@@ -98,3 +102,90 @@ def test_golden_signature_lease_and_bucket() -> None:
         "1036:deny:4:0",
     ]
     assert len(GENESIS_HASH) == 64
+
+
+def _acceptance():
+    root = Path(__file__).resolve().parents[1] / "acceptance" / "v0.5"
+    if str(root) not in sys.path:
+        sys.path.insert(0, str(root))
+    import support
+
+    return support
+
+
+def test_host_port_must_be_numeric(tmp_path: Path) -> None:
+    allowed = ("hub.example.org",)
+    assert host_allowed("hub.example.org:443", allowed)
+    assert host_allowed("hub.example.org:65535", allowed)
+    assert not host_allowed("hub.example.org:443evil", allowed)
+    assert not host_allowed("hub.example.org:0", allowed)
+    assert not host_allowed("hub.example.org:65536", allowed)
+    assert host_allowed("[::1]:443", ("[::1]",))
+    assert not host_allowed("[::1]:443evil", ("[::1]",))
+    support = _acceptance()
+    with support.start_http_server(
+        tmp_path / "swarm.db",
+        mode="off",
+        extra_env={"FORGESWARM_ALLOWED_HOSTS": "hub.example.org"},
+    ) as server:
+        denied = support.http_request(
+            server.base_url, "GET", "/", host="hub.example.org:443evil"
+        )
+        support.assert_http_code(denied, 421, "HOST_NOT_ALLOWED")
+        accepted = support.http_request(
+            server.base_url, "GET", "/", host="hub.example.org:443"
+        )
+        assert accepted.status_code == 200
+
+
+def test_padded_agent_id_cannot_impersonate_a_federated_donor(tmp_path: Path) -> None:
+    asyncio.run(_padded_agent(tmp_path))
+
+
+async def _padded_agent(tmp_path: Path) -> None:
+    support = _acceptance()
+    db = tmp_path / "swarm.db"
+    with support.start_http_server(db, mode="optional") as server:
+        async with support.http_mcp_session(server.mcp_url) as session:
+            project = await support.create_project(session, "plain")
+            created = await support.plan_tasks(
+                session, project["id"], [{"title": "slice", "role": "any"}]
+            )
+        support.enroll_ok(server, support.create_invite(server)["invite_token"], "donor-a")
+        before = _mutation_snapshot(support, db)
+        task_id = created[0]["id"]
+        async with support.http_mcp_session(server.mcp_url) as session:
+            claimed = await support.invoke(
+                session, "claim_task", task_id=task_id, agent_id=" donor-a"
+            )
+            support.assert_code(claimed, "SIGNATURE_REQUIRED")
+            saved = await support.invoke(
+                session,
+                "save_context",
+                project_id=project["id"],
+                key="note",
+                content="padded",
+                agent_id="\tdonor-a\n",
+            )
+            support.assert_code(saved, "SIGNATURE_REQUIRED")
+        task = support.fetchall(db, "SELECT status, claimed_by FROM tasks WHERE id=?", (task_id,))[0]
+        assert task["status"] == "open"
+        assert task["claimed_by"] is None
+        assert _mutation_snapshot(support, db) == before
+
+
+def _mutation_snapshot(support, db: Path) -> dict:
+    ledger = support.fetchall(db, "SELECT COUNT(*) AS n FROM ledger")[0]["n"]
+    context = support.fetchall(db, "SELECT COUNT(*) AS n FROM context")[0]["n"]
+    donor = support.fetchall(
+        db,
+        "SELECT calls_used, bytes_used, tokens_used FROM donors WHERE agent_id=?",
+        ("donor-a",),
+    )[0]
+    return {
+        "ledger": ledger,
+        "context": context,
+        "calls_used": donor["calls_used"],
+        "bytes_used": donor["bytes_used"],
+        "tokens_used": donor["tokens_used"],
+    }
