@@ -18,6 +18,23 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Optional
 
+from .brief import one_line, render_frontier_brief
+from .limits import (
+    BUDGET_EXCEEDED,
+    CHECK_REQUIRED,
+    CONTEXT_TYPE,
+    DECISION_TYPE,
+    EARLY_STOP,
+    EARLY_STOP_K,
+    EARLY_STOPPED_STATUS,
+    FAILED_APPROACH_TAG,
+    HIGH_SIGNAL_TAG,
+    INSPECTOR_ROLES,
+    NOISE_TAG,
+    PAUSED,
+    RECENT_FAILED_APPROACHES,
+    coded,
+)
 from .models import (
     Agent,
     Briefing,
@@ -31,6 +48,7 @@ from .models import (
     Submission,
     Task,
 )
+from .tokens import count_tokens, payload_key
 
 DEFAULT_LEASE_SECONDS = 900
 
@@ -40,7 +58,13 @@ CREATE TABLE IF NOT EXISTS projects (
     goal TEXT NOT NULL,
     constraints TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL DEFAULT 'active',
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    mission_token_cap INTEGER,
+    mission_call_cap INTEGER,
+    tokens_used INTEGER NOT NULL DEFAULT 0,
+    calls_used INTEGER NOT NULL DEFAULT 0,
+    paused INTEGER NOT NULL DEFAULT 0,
+    steering TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS tasks (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -55,6 +79,8 @@ CREATE TABLE IF NOT EXISTS tasks (
     iteration INTEGER NOT NULL DEFAULT 0,
     summary TEXT NOT NULL DEFAULT '',
     artifacts TEXT NOT NULL DEFAULT '[]',
+    check_failures INTEGER NOT NULL DEFAULT 0,
+    approach_failures INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -71,6 +97,10 @@ CREATE TABLE IF NOT EXISTS context (
     tags TEXT NOT NULL DEFAULT '[]',
     author TEXT NOT NULL DEFAULT '',
     updated_at TEXT NOT NULL,
+    task_id INTEGER REFERENCES tasks(id),
+    verified INTEGER NOT NULL DEFAULT 0,
+    iteration INTEGER NOT NULL DEFAULT 0,
+    payload_hash TEXT,
     UNIQUE (project_id, key)
 );
 CREATE TABLE IF NOT EXISTS decisions (
@@ -79,7 +109,8 @@ CREATE TABLE IF NOT EXISTS decisions (
     decision TEXT NOT NULL,
     rationale TEXT NOT NULL DEFAULT '',
     author TEXT NOT NULL DEFAULT '',
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    payload_hash TEXT
 );
 CREATE TABLE IF NOT EXISTS submissions (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -107,6 +138,7 @@ CREATE TABLE IF NOT EXISTS checks (
     stdout TEXT NOT NULL DEFAULT '',
     stderr TEXT NOT NULL DEFAULT '',
     duration_seconds REAL NOT NULL DEFAULT 0,
+    iteration INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS discussions (
@@ -130,8 +162,15 @@ CREATE TABLE IF NOT EXISTS agents (
     id TEXT PRIMARY KEY,
     role TEXT NOT NULL DEFAULT 'any',
     capabilities TEXT NOT NULL DEFAULT '',
-    last_seen TEXT NOT NULL
+    last_seen TEXT NOT NULL,
+    token_cap INTEGER,
+    call_cap INTEGER,
+    tokens_used INTEGER NOT NULL DEFAULT 0,
+    calls_used INTEGER NOT NULL DEFAULT 0
 );
+CREATE INDEX IF NOT EXISTS idx_context_payload ON context(project_id, payload_hash);
+CREATE INDEX IF NOT EXISTS idx_decisions_payload ON decisions(project_id, payload_hash);
+CREATE INDEX IF NOT EXISTS idx_checks_task_iter ON checks(task_id, iteration, exit_code);
 """
 
 
@@ -162,17 +201,167 @@ class Store:
         self._conn.execute("PRAGMA foreign_keys=ON")
         with self._lock, self._conn:
             self._conn.executescript(_SCHEMA)
+            self._migrate()
 
     def close(self) -> None:
         self._conn.close()
 
+    def _migrate(self) -> None:
+        """Add v0.2 columns when opening a database created by v0.1."""
+
+        def add(table: str, name: str, ddl: str) -> None:
+            have = {row[1] for row in self._conn.execute(f"PRAGMA table_info({table})")}
+            if name not in have:
+                self._conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {ddl}")
+
+        add("projects", "mission_token_cap", "INTEGER")
+        add("projects", "mission_call_cap", "INTEGER")
+        add("projects", "tokens_used", "INTEGER NOT NULL DEFAULT 0")
+        add("projects", "calls_used", "INTEGER NOT NULL DEFAULT 0")
+        add("projects", "paused", "INTEGER NOT NULL DEFAULT 0")
+        add("projects", "steering", "TEXT NOT NULL DEFAULT ''")
+        add("tasks", "check_failures", "INTEGER NOT NULL DEFAULT 0")
+        add("tasks", "approach_failures", "INTEGER NOT NULL DEFAULT 0")
+        add("context", "task_id", "INTEGER")
+        add("context", "verified", "INTEGER NOT NULL DEFAULT 0")
+        add("context", "iteration", "INTEGER NOT NULL DEFAULT 0")
+        add("context", "payload_hash", "TEXT")
+        add("decisions", "payload_hash", "TEXT")
+        add("checks", "iteration", "INTEGER NOT NULL DEFAULT 0")
+        add("agents", "token_cap", "INTEGER")
+        add("agents", "call_cap", "INTEGER")
+        add("agents", "tokens_used", "INTEGER NOT NULL DEFAULT 0")
+        add("agents", "calls_used", "INTEGER NOT NULL DEFAULT 0")
+
+    def _ensure_writable(self, project_id: int) -> None:
+        row = self._conn.execute(
+            "SELECT paused FROM projects WHERE id=?", (project_id,)
+        ).fetchone()
+        if row is None:
+            raise StoreError(f"No project with id {project_id}.")
+        if row["paused"]:
+            raise StoreError(coded(PAUSED, f"project {project_id} is paused."))
+
+    def _charge(self, project_id: int, agent_id: str, tokens: int) -> None:
+        """Reserve one metered call. Caller holds the write transaction."""
+        project = self._conn.execute(
+            "SELECT mission_token_cap, mission_call_cap, tokens_used, calls_used"
+            " FROM projects WHERE id=?",
+            (project_id,),
+        ).fetchone()
+        if project is None:
+            raise StoreError(f"No project with id {project_id}.")
+        if (
+            project["mission_call_cap"] is not None
+            and project["calls_used"] + 1 > project["mission_call_cap"]
+        ):
+            raise StoreError(coded(
+                BUDGET_EXCEEDED,
+                f"mission call cap {project['mission_call_cap']} reached",
+            ))
+        if (
+            project["mission_token_cap"] is not None
+            and project["tokens_used"] + tokens > project["mission_token_cap"]
+        ):
+            raise StoreError(coded(
+                BUDGET_EXCEEDED,
+                f"mission token cap {project['mission_token_cap']} reached",
+            ))
+        agent = None
+        if agent_id:
+            agent = self._conn.execute(
+                "SELECT token_cap, call_cap, tokens_used, calls_used FROM agents WHERE id=?",
+                (agent_id,),
+            ).fetchone()
+            if agent is not None:
+                if agent["call_cap"] is not None and agent["calls_used"] + 1 > agent["call_cap"]:
+                    raise StoreError(coded(
+                        BUDGET_EXCEEDED,
+                        f"agent {agent_id} call cap {agent['call_cap']} reached",
+                    ))
+                if (
+                    agent["token_cap"] is not None
+                    and agent["tokens_used"] + tokens > agent["token_cap"]
+                ):
+                    raise StoreError(coded(
+                        BUDGET_EXCEEDED,
+                        f"agent {agent_id} token cap {agent['token_cap']} reached",
+                    ))
+        self._conn.execute(
+            "UPDATE projects SET calls_used=calls_used+1, tokens_used=tokens_used+? WHERE id=?",
+            (tokens, project_id),
+        )
+        if agent is not None:
+            self._conn.execute(
+                "UPDATE agents SET calls_used=calls_used+1, tokens_used=tokens_used+? WHERE id=?",
+                (tokens, agent_id),
+            )
+
+    def _freeze_task(self, task_id: int) -> None:
+        self._conn.execute(
+            "UPDATE tasks SET status=?, claimed_by=NULL, lease_expires_at=NULL, updated_at=?"
+            " WHERE id=? AND status != 'done'",
+            (EARLY_STOPPED_STATUS, _now(), task_id),
+        )
+
+    def _materialize_approach_stops(
+        self, project_id: Optional[int] = None, task_id: Optional[int] = None
+    ) -> None:
+        """Freeze slices that have accumulated K failed approaches.
+
+        The frontier brief records a longer failure history than K in one
+        burst of posts. The freeze becomes visible when the board is listed
+        or a worker tries to claim the slice, which is when further posts
+        start returning EARLY_STOP.
+        """
+        query = (
+            "SELECT id FROM tasks WHERE approach_failures >= ?"
+            " AND status NOT IN ('done', ?)"
+        )
+        args: list[Any] = [EARLY_STOP_K, EARLY_STOPPED_STATUS]
+        if project_id is not None:
+            query += " AND project_id=?"
+            args.append(project_id)
+        if task_id is not None:
+            query += " AND id=?"
+            args.append(task_id)
+        with self._lock, self._conn:
+            rows = self._conn.execute(query, args).fetchall()
+            for row in rows:
+                self._freeze_task(row["id"])
+
+    def has_passing_check(self, task_id: int, iteration: int) -> bool:
+        row = self._conn.execute(
+            "SELECT 1 FROM checks WHERE task_id=? AND iteration=? AND exit_code=0 LIMIT 1",
+            (task_id, iteration),
+        ).fetchone()
+        return row is not None
+
+    def viewer_can_inspect(self, agent_id: str) -> bool:
+        """Reviewers and admins can read unverified posts. Workers cannot."""
+        if not agent_id:
+            return False
+        row = self._conn.execute(
+            "SELECT role FROM agents WHERE id=?", (agent_id,)
+        ).fetchone()
+        if row is None:
+            return False
+        return str(row["role"]).casefold() in INSPECTOR_ROLES
+
     # ------------------------------------------------------------- projects
 
-    def create_project(self, goal: str, constraints: str = "") -> Project:
+    def create_project(
+        self,
+        goal: str,
+        constraints: str = "",
+        mission_token_cap: Optional[int] = None,
+        mission_call_cap: Optional[int] = None,
+    ) -> Project:
         with self._lock, self._conn:
             cur = self._conn.execute(
-                "INSERT INTO projects (goal, constraints, created_at) VALUES (?, ?, ?)",
-                (goal, constraints, _now()),
+                "INSERT INTO projects (goal, constraints, created_at, mission_token_cap,"
+                " mission_call_cap) VALUES (?, ?, ?, ?, ?)",
+                (goal, constraints, _now(), mission_token_cap, mission_call_cap),
             )
         return self.get_project(cur.lastrowid)
 
@@ -204,6 +393,8 @@ class Store:
         d = dict(row)
         d["artifacts"] = json.loads(d["artifacts"])
         d["depends_on"] = deps
+        d.pop("check_failures", None)
+        d.pop("approach_failures", None)
         return Task(**d)
 
     def create_task(
@@ -216,6 +407,7 @@ class Store:
         depends_on: Optional[list[int]] = None,
     ) -> Task:
         self.get_project(project_id)
+        self._ensure_writable(project_id)
         depends_on = depends_on or []
         for dep in depends_on:
             self.get_task(dep)
@@ -265,6 +457,7 @@ class Store:
         ready_only: bool = False,
     ) -> list[Task]:
         self._release_expired_leases()
+        self._materialize_approach_stops(project_id=project_id)
         q = "SELECT * FROM tasks WHERE project_id=?"
         args: list[Any] = [project_id]
         if status:
@@ -280,7 +473,13 @@ class Store:
         self, task_id: int, agent_id: str, lease_seconds: int = DEFAULT_LEASE_SECONDS
     ) -> Task:
         self._release_expired_leases()
+        self._materialize_approach_stops(task_id=task_id)
         task = self.get_task(task_id)
+        self._ensure_writable(task.project_id)
+        if task.status == EARLY_STOPPED_STATUS:
+            raise StoreError(coded(
+                EARLY_STOP, f"task {task_id} is frozen until a human reopens it."
+            ))
         if task.status != "open":
             raise StoreError(
                 f"Task {task_id} is '{task.status}'"
@@ -314,6 +513,11 @@ class Store:
         task = self.get_task(task_id)
         if task.claimed_by and task.claimed_by != agent_id:
             raise StoreError(f"Task {task_id} is claimed by {task.claimed_by}, not {agent_id}.")
+        if task.status == EARLY_STOPPED_STATUS:
+            raise StoreError(coded(
+                EARLY_STOP, f"task {task_id} is frozen until a human reopens it."
+            ))
+        self._ensure_writable(task.project_id)
         if status is not None and status not in ("claimed", "in_progress"):
             raise StoreError(
                 "update_task only moves between 'claimed' and 'in_progress'."
@@ -345,12 +549,23 @@ class Store:
         agent_id: str,
         summary: str,
         artifacts: Optional[list[str]] = None,
+        require_check: bool = False,
     ) -> Task:
         task = self.get_task(task_id)
         if task.status == "done":
             raise StoreError(f"Task {task_id} is already done.")
         if task.claimed_by and task.claimed_by != agent_id:
             raise StoreError(f"Task {task_id} is claimed by {task.claimed_by}, not {agent_id}.")
+        if task.status == EARLY_STOPPED_STATUS:
+            raise StoreError(coded(
+                EARLY_STOP, f"task {task_id} is frozen until a human reopens it."
+            ))
+        self._ensure_writable(task.project_id)
+        if require_check and not self.has_passing_check(task_id, task.iteration):
+            raise StoreError(coded(
+                CHECK_REQUIRED,
+                "complete_task requires a passing run_checks on the current iteration.",
+            ))
         with self._lock, self._conn:
             self._conn.execute(
                 "UPDATE tasks SET status='done', summary=?, artifacts=?, lease_expires_at=NULL,"
@@ -381,27 +596,96 @@ class Store:
 
     def save_context(
         self, project_id: int, key: str, content: str, tags: Optional[list[str]] = None,
-        author: str = "",
+        author: str = "", task_id: Optional[int] = None,
     ) -> ContextEntry:
+        tags = list(tags or [])
         self.get_project(project_id)
+        task_iteration = 0
+        if task_id is not None:
+            task = self.get_task(task_id)
+            if task.project_id != project_id:
+                raise StoreError(
+                    f"Task {task_id} belongs to project {task.project_id}, not {project_id}."
+                )
+            task_iteration = task.iteration
+        digest = payload_key(CONTEXT_TYPE, content)
         with self._lock, self._conn:
-            self._conn.execute(
-                "INSERT INTO context (project_id, key, content, tags, author, updated_at)"
-                " VALUES (?, ?, ?, ?, ?, ?)"
-                " ON CONFLICT (project_id, key) DO UPDATE SET content=excluded.content,"
-                " tags=excluded.tags, author=excluded.author, updated_at=excluded.updated_at",
-                (project_id, key, content, json.dumps(tags or []), author, _now()),
-            )
-        row = self._conn.execute(
-            "SELECT * FROM context WHERE project_id=? AND key=?", (project_id, key)
-        ).fetchone()
+            self._ensure_writable(project_id)
+            if task_id is not None:
+                status = self._conn.execute(
+                    "SELECT status FROM tasks WHERE id=?", (task_id,)
+                ).fetchone()
+                if status is None:
+                    raise StoreError(f"No task with id {task_id}.")
+                if status["status"] == EARLY_STOPPED_STATUS:
+                    raise StoreError(coded(
+                        EARLY_STOP, f"task {task_id} is frozen until a human reopens it."
+                    ))
+            existing = self._conn.execute(
+                "SELECT * FROM context WHERE project_id=? AND payload_hash=? ORDER BY id LIMIT 1",
+                (project_id, digest),
+            ).fetchone()
+            if existing is not None:
+                return self._context_from_row(existing)
+            self._charge(project_id, author, count_tokens(content))
+            current = self._conn.execute(
+                "SELECT id FROM context WHERE project_id=? AND key=?",
+                (project_id, key),
+            ).fetchone()
+            now = _now()
+            inserted = False
+            if current is not None:
+                if task_id is None:
+                    self._conn.execute(
+                        "UPDATE context SET content=?, tags=?, author=?, updated_at=?,"
+                        " payload_hash=?, verified=0 WHERE id=?",
+                        (content, json.dumps(tags), author, now, digest, current["id"]),
+                    )
+                else:
+                    self._conn.execute(
+                        "UPDATE context SET content=?, tags=?, author=?, updated_at=?,"
+                        " payload_hash=?, verified=0, task_id=?, iteration=? WHERE id=?",
+                        (
+                            content, json.dumps(tags), author, now, digest,
+                            task_id, task_iteration, current["id"],
+                        ),
+                    )
+                entry_id = current["id"]
+            else:
+                cur = self._conn.execute(
+                    "INSERT INTO context (project_id, key, content, tags, author, updated_at,"
+                    " task_id, verified, iteration, payload_hash)"
+                    " VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?)",
+                    (
+                        project_id, key, content, json.dumps(tags), author, now,
+                        task_id, task_iteration, digest,
+                    ),
+                )
+                entry_id = cur.lastrowid
+                inserted = True
+            if inserted and task_id is not None and FAILED_APPROACH_TAG in tags:
+                self._conn.execute(
+                    "UPDATE tasks SET approach_failures=approach_failures+1, updated_at=?"
+                    " WHERE id=?",
+                    (now, task_id),
+                )
+            row = self._conn.execute(
+                "SELECT * FROM context WHERE id=?", (entry_id,)
+            ).fetchone()
         return self._context_from_row(row)
 
     @staticmethod
     def _context_from_row(row: sqlite3.Row) -> ContextEntry:
         d = dict(row)
         d["tags"] = json.loads(d["tags"])
+        d.pop("payload_hash", None)
         return ContextEntry(**d)
+
+    @staticmethod
+    def _decision_from_row(row: sqlite3.Row) -> Decision:
+        d = dict(row)
+        d.pop("payload_hash", None)
+        return Decision(**d)
 
     def search_context(self, project_id: int, query: str = "", limit: int = 20) -> list[ContextEntry]:
         like = f"%{query}%"
@@ -412,24 +696,45 @@ class Store:
         ).fetchall()
         return [self._context_from_row(r) for r in rows]
 
+    def search_context_for(
+        self, project_id: int, query: str = "", limit: int = 20, agent_id: str = ""
+    ) -> list[ContextEntry]:
+        """Worker-facing search. Inspectors still see unverified and noise posts."""
+        hits = self.search_context(project_id, query=query, limit=limit)
+        if self.viewer_can_inspect(agent_id):
+            return hits
+        return [hit for hit in hits if hit.verified and NOISE_TAG not in hit.tags]
+
     def record_decision(
         self, project_id: int, decision: str, rationale: str = "", author: str = ""
     ) -> Decision:
         self.get_project(project_id)
+        digest = payload_key(DECISION_TYPE, decision)
         with self._lock, self._conn:
+            self._ensure_writable(project_id)
+            existing = self._conn.execute(
+                "SELECT * FROM decisions WHERE project_id=? AND payload_hash=?"
+                " ORDER BY id LIMIT 1",
+                (project_id, digest),
+            ).fetchone()
+            if existing is not None:
+                return self._decision_from_row(existing)
+            self._charge(project_id, author, count_tokens(decision))
             cur = self._conn.execute(
-                "INSERT INTO decisions (project_id, decision, rationale, author, created_at)"
-                " VALUES (?, ?, ?, ?, ?)",
-                (project_id, decision, rationale, author, _now()),
+                "INSERT INTO decisions (project_id, decision, rationale, author, created_at,"
+                " payload_hash) VALUES (?, ?, ?, ?, ?, ?)",
+                (project_id, decision, rationale, author, _now(), digest),
             )
-        row = self._conn.execute("SELECT * FROM decisions WHERE id=?", (cur.lastrowid,)).fetchone()
-        return Decision(**dict(row))
+            row = self._conn.execute(
+                "SELECT * FROM decisions WHERE id=?", (cur.lastrowid,)
+            ).fetchone()
+        return self._decision_from_row(row)
 
     def list_decisions(self, project_id: int) -> list[Decision]:
         rows = self._conn.execute(
             "SELECT * FROM decisions WHERE project_id=? ORDER BY id", (project_id,)
         ).fetchall()
-        return [Decision(**dict(r)) for r in rows]
+        return [self._decision_from_row(r) for r in rows]
 
     # --------------------------------------------------------------- review
 
@@ -444,6 +749,11 @@ class Store:
             )
         if task.claimed_by and task.claimed_by != agent_id:
             raise StoreError(f"Task {task_id} is claimed by {task.claimed_by}, not {agent_id}.")
+        if task.status == EARLY_STOPPED_STATUS:
+            raise StoreError(coded(
+                EARLY_STOP, f"task {task_id} is frozen until a human reopens it."
+            ))
+        self._ensure_writable(task.project_id)
         with self._lock, self._conn:
             cur = self._conn.execute(
                 "INSERT INTO submissions (task_id, content, self_assessment, submitted_by,"
@@ -476,7 +786,12 @@ class Store:
         return [dict(r) for r in rows]
 
     def post_review(
-        self, submission_id: int, reviewer: str, verdict: str, comments: str = ""
+        self,
+        submission_id: int,
+        reviewer: str,
+        verdict: str,
+        comments: str = "",
+        require_check: bool = False,
     ) -> Review:
         sub = self.get_submission(submission_id)
         if sub.status != "pending":
@@ -485,6 +800,17 @@ class Store:
             raise StoreError("verdict must be 'approve' or 'request_changes'.")
         if reviewer == sub.submitted_by:
             raise StoreError("Self-review is not allowed: a different agent must review.")
+        task = self.get_task(sub.task_id)
+        if (
+            require_check
+            and verdict == "approve"
+            and not self.has_passing_check(task.id, task.iteration)
+        ):
+            raise StoreError(coded(
+                CHECK_REQUIRED,
+                "approve requires a passing run_checks on the current iteration.",
+            ))
+        self._ensure_writable(task.project_id)
         now = _now()
         with self._lock, self._conn:
             cur = self._conn.execute(
@@ -531,25 +857,58 @@ class Store:
         self, task_id: int, command: str, exit_code: int, stdout: str, stderr: str,
         duration_seconds: float,
     ) -> CheckRun:
-        self.get_task(task_id)
+        task = self.get_task(task_id)
+        now = _now()
         with self._lock, self._conn:
             cur = self._conn.execute(
                 "INSERT INTO checks (task_id, command, exit_code, stdout, stderr,"
-                " duration_seconds, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (task_id, command, exit_code, stdout, stderr, duration_seconds, _now()),
+                " duration_seconds, iteration, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (task_id, command, exit_code, stdout, stderr, duration_seconds, task.iteration, now),
             )
-        row = self._conn.execute("SELECT * FROM checks WHERE id=?", (cur.lastrowid,)).fetchone()
-        return CheckRun(**dict(row))
+            if exit_code == 0:
+                self._conn.execute(
+                    "UPDATE tasks SET check_failures=0, updated_at=? WHERE id=?",
+                    (now, task_id),
+                )
+                self._conn.execute(
+                    "UPDATE context SET verified=1 WHERE task_id=? AND verified=0",
+                    (task_id,),
+                )
+            else:
+                self._conn.execute(
+                    "UPDATE tasks SET check_failures=check_failures+1, updated_at=? WHERE id=?",
+                    (now, task_id),
+                )
+                streak = self._conn.execute(
+                    "SELECT check_failures FROM tasks WHERE id=?", (task_id,)
+                ).fetchone()
+                if streak["check_failures"] >= EARLY_STOP_K:
+                    self._freeze_task(task_id)
+            row = self._conn.execute(
+                "SELECT * FROM checks WHERE id=?", (cur.lastrowid,)
+            ).fetchone()
+        check_data = dict(row)
+        check_data.pop("iteration", None)
+        return CheckRun(**check_data)
 
     # --------------------------------------------------------------- agents
 
-    def register_agent(self, agent_id: str, role: str = "any", capabilities: str = "") -> Agent:
+    def register_agent(
+        self,
+        agent_id: str,
+        role: str = "any",
+        capabilities: str = "",
+        token_cap: Optional[int] = None,
+        call_cap: Optional[int] = None,
+    ) -> Agent:
         with self._lock, self._conn:
             self._conn.execute(
-                "INSERT INTO agents (id, role, capabilities, last_seen) VALUES (?, ?, ?, ?)"
+                "INSERT INTO agents (id, role, capabilities, last_seen, token_cap, call_cap)"
+                " VALUES (?, ?, ?, ?, ?, ?)"
                 " ON CONFLICT (id) DO UPDATE SET role=excluded.role,"
-                " capabilities=excluded.capabilities, last_seen=excluded.last_seen",
-                (agent_id, role, capabilities, _now()),
+                " capabilities=excluded.capabilities, last_seen=excluded.last_seen,"
+                " token_cap=excluded.token_cap, call_cap=excluded.call_cap",
+                (agent_id, role, capabilities, _now(), token_cap, call_cap),
             )
         row = self._conn.execute("SELECT * FROM agents WHERE id=?", (agent_id,)).fetchone()
         return Agent(**dict(row))
@@ -570,6 +929,7 @@ class Store:
 
     def open_discussion(self, project_id: int, topic: str, agent_id: str = "") -> Discussion:
         self.get_project(project_id)
+        self._ensure_writable(project_id)
         with self._lock, self._conn:
             cur = self._conn.execute(
                 "INSERT INTO discussions (project_id, topic, opened_by, created_at)"
@@ -612,6 +972,7 @@ class Store:
                 f"Discussion {discussion_id} is resolved: {disc.resolution!r}."
                 " Open a new discussion to revisit it."
             )
+        self._ensure_writable(disc.project_id)
         with self._lock, self._conn:
             cur = self._conn.execute(
                 "INSERT INTO discussion_posts (discussion_id, agent_id, position, created_at)"
@@ -638,6 +999,7 @@ class Store:
                 f"Discussion {discussion_id} has positions from {len(voices)} agent(s);"
                 " at least 2 distinct agents must post before it can be resolved."
             )
+        self._ensure_writable(disc.project_id)
         digest = "; ".join(f"{p.agent_id}: {p.position[:120]}" for p in posts[-6:])
         decision = self.record_decision(
             disc.project_id,
@@ -743,3 +1105,118 @@ class Store:
             related_context=related,
             prior_review_feedback=self.reviews_for_task(task_id),
         )
+
+    # ------------------------------------------------------- frontier brief
+
+    def frontier_brief(self, project_id: int) -> str:
+        """Worker-facing brief: verified decisions, recent failures, then context."""
+        project = self.get_project(project_id)
+        decisions = [
+            line for line in (one_line(item.decision) for item in self.list_decisions(project_id))
+            if line.strip()
+        ]
+        rows = self._conn.execute(
+            "SELECT * FROM context WHERE project_id=? AND verified=1 ORDER BY id",
+            (project_id,),
+        ).fetchall()
+        entries = [self._context_from_row(row) for row in rows]
+
+        def lines_for(keep) -> list[str]:
+            found: list[str] = []
+            for entry in entries:
+                if not keep(entry):
+                    continue
+                line = one_line(entry.content)
+                if line.strip():
+                    found.append(line)
+            return found
+
+        failed = lines_for(
+            lambda entry: FAILED_APPROACH_TAG in entry.tags and NOISE_TAG not in entry.tags
+        )[-RECENT_FAILED_APPROACHES:]
+        high_signal = lines_for(
+            lambda entry: HIGH_SIGNAL_TAG in entry.tags
+            and FAILED_APPROACH_TAG not in entry.tags
+            and NOISE_TAG not in entry.tags
+        )
+        context = lines_for(
+            lambda entry: HIGH_SIGNAL_TAG not in entry.tags
+            and FAILED_APPROACH_TAG not in entry.tags
+            and NOISE_TAG not in entry.tags
+        )
+        return render_frontier_brief(
+            project_id=project.id,
+            goal=project.goal,
+            constraints=project.constraints,
+            steering=project.steering,
+            decisions=decisions,
+            failed=failed,
+            high_signal=high_signal,
+            context=context,
+        )
+
+    # -------------------------------------------------------------- steering
+
+    def set_paused(self, project_id: int, paused: bool) -> None:
+        self.get_project(project_id)
+        with self._lock, self._conn:
+            self._conn.execute(
+                "UPDATE projects SET paused=? WHERE id=?",
+                (1 if paused else 0, project_id),
+            )
+
+    def set_steering(self, project_id: int, instruction: str) -> None:
+        self.get_project(project_id)
+        cleaned = instruction.replace("\r", " ").replace("\n", " ")
+        with self._lock, self._conn:
+            self._conn.execute(
+                "UPDATE projects SET steering=? WHERE id=?",
+                (cleaned, project_id),
+            )
+
+    def set_entry_tag(self, project_id: int, entry_id: int, tag: str) -> None:
+        self.get_project(project_id)
+        row = self._conn.execute("SELECT * FROM context WHERE id=?", (entry_id,)).fetchone()
+        if row is None or row["project_id"] != project_id:
+            raise StoreError(f"No context entry {entry_id} on project {project_id}.")
+        tags = [item for item in json.loads(row["tags"]) if item not in (NOISE_TAG, HIGH_SIGNAL_TAG)]
+        tags.append(tag)
+        with self._lock, self._conn:
+            self._conn.execute(
+                "UPDATE context SET tags=?, updated_at=? WHERE id=?",
+                (json.dumps(tags), _now(), entry_id),
+            )
+
+    def override_decision(
+        self, project_id: int, decision_id: int, decision: str, rationale: str
+    ) -> Decision:
+        self.get_project(project_id)
+        row = self._conn.execute(
+            "SELECT * FROM decisions WHERE id=?", (decision_id,)
+        ).fetchone()
+        if row is None or row["project_id"] != project_id:
+            raise StoreError(f"No decision {decision_id} on project {project_id}.")
+        digest = payload_key(DECISION_TYPE, decision)
+        with self._lock, self._conn:
+            self._conn.execute(
+                "UPDATE decisions SET decision=?, rationale=?, payload_hash=? WHERE id=?",
+                (decision, rationale, digest, decision_id),
+            )
+            updated = self._conn.execute(
+                "SELECT * FROM decisions WHERE id=?", (decision_id,)
+            ).fetchone()
+        return self._decision_from_row(updated)
+
+    def reopen_slice(self, project_id: int, task_id: int) -> Task:
+        task = self.get_task(task_id)
+        if task.project_id != project_id:
+            raise StoreError(
+                f"Task {task_id} belongs to project {task.project_id}, not {project_id}."
+            )
+        with self._lock, self._conn:
+            self._conn.execute(
+                "UPDATE tasks SET status='open', claimed_by=NULL, lease_expires_at=NULL,"
+                " check_failures=0, approach_failures=0, updated_at=? WHERE id=?",
+                (_now(), task_id),
+            )
+        return self.get_task(task_id)

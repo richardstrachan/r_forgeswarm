@@ -44,9 +44,16 @@ def register(mcp: FastMCP, store: Store) -> None:
     ) -> Review:
         """Post a verdict on a submission: 'approve' or 'request_changes'.
 
-        approve completes the task. request_changes sends it straight back to
-        the author as in_progress with your comments attached to their next
-        briefing — be specific and actionable. You cannot review your own
-        submission.
+        approve completes the task and requires a passing run_checks on the
+        task's current iteration. request_changes is not gated: it sends the
+        task straight back to the author as in_progress with your comments
+        attached to their next briefing — be specific and actionable. You
+        cannot review your own submission.
         """
-        return store.post_review(submission_id, reviewer=agent_id, verdict=verdict, comments=comments)
+        return store.post_review(
+            submission_id,
+            reviewer=agent_id,
+            verdict=verdict,
+            comments=comments,
+            require_check=True,
+        )

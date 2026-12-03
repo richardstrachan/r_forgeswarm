@@ -10,6 +10,7 @@ reviewers judge real check results instead of an agent's claim that
 from __future__ import annotations
 
 import shlex
+import shutil
 import subprocess
 import time
 from pathlib import Path
@@ -47,8 +48,14 @@ def register(mcp: FastMCP, store: Store) -> None:
         Include the relevant output in your submit_for_review content.
         """
         timeout_seconds = min(max(1, timeout_seconds), MAX_TIMEOUT)
+        if "\x00" in command or "\n" in command or "\r" in command:
+            raise StoreError("Command contains a forbidden control character.")
+        if "://" in command.lower():
+            raise StoreError(
+                "run_checks does not fetch remote URLs. Pass a local verification command."
+            )
         # POSIX-style splitting so quoted args work; put paths in `cwd`, not the command.
-        argv = shlex.split(command)
+        argv = shlex.split(command, posix=True)
         if not argv:
             raise StoreError("Empty command.")
         exe = Path(argv[0]).name.lower().removesuffix(".exe")
@@ -57,6 +64,15 @@ def register(mcp: FastMCP, store: Store) -> None:
                 f"'{exe}' is not in the allowlist {sorted(ALLOWED_COMMANDS)}."
                 " run_checks is for verification commands only."
             )
+        # Some images only ship python3. Keep the recorded command unchanged.
+        resolved = shutil.which(argv[0])
+        if resolved is None and exe == "python":
+            resolved = shutil.which("python3")
+        if resolved is None:
+            raise StoreError(f"Executable '{argv[0]}' not found on this machine.")
+        argv[0] = resolved
+        task = store.get_task(task_id)
+        store._ensure_writable(task.project_id)
         workdir = Path(cwd)
         if not workdir.is_dir():
             raise StoreError(f"cwd '{cwd}' is not a directory.")

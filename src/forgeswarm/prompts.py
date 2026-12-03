@@ -43,14 +43,19 @@ Work loop — repeat until list_tasks(project_id={project_id}, ready_only=true) 
 3. claim_task it, then get_briefing(task_id) and READ it: the project
    constraints, decisions, and prior review feedback are binding.
 4. Do the work. Save anything other agents will need via save_context
-   (tag it 'task-<id>'). Run run_checks for tests/linters where relevant.
-   If you face a contested choice, open_discussion and post your position
-   instead of deciding unilaterally; resolve_discussion makes it binding.
-5. submit_for_review with the concrete work product and an honest
-   self_assessment. If a review requests changes, the task comes back to
-   you: get_briefing again, address every comment, resubmit.
+   (tag it 'task-<id>' and pass task_id). Run run_checks for tests/linters.
+   A passing check verifies your posts and is required before complete_task
+   or an approving review. If a review requests changes, that iteration
+   needs a new passing check. If you face a contested choice,
+   open_discussion and post your position instead of deciding unilaterally;
+   resolve_discussion makes it binding.
+5. Read get_frontier_brief before starting so you don't repeat a recorded
+   failed approach. submit_for_review with the concrete work product and an
+   honest self_assessment. If a review requests changes, the task comes back
+   to you: get_briefing again, address every comment, resubmit.
 
-Never mark substantive work done via complete_task — reviews exist for a reason."""
+Never mark substantive work done via complete_task — reviews exist for a reason.
+complete_task still requires a passing run_checks on the current iteration."""
 
     @mcp.prompt()
     def reviewer(project_id: int, agent_id: str = "reviewer-1") -> str:
@@ -63,9 +68,11 @@ Work loop — repeat while work remains:
 3. Read it against the task's briefing (get_briefing) — does it satisfy the
    description, the project constraints, and the recorded decisions? Did the
    author run checks, and did they pass?
-4. post_review with verdict 'approve' only when you would ship it.
+4. post_review with verdict 'approve' only when you would ship it and this
+   iteration has a passing run_checks (approve is rejected without one).
    Otherwise 'request_changes' with numbered, actionable comments — the
-   author sees exactly what you write and nothing more.
+   author sees exactly what you write and nothing more. request_changes
+   does not require a check, but the next iteration does before approval.
 
 Be strict on iteration 0, pragmatic by iteration 2; flag anything you cannot
 verify rather than guessing."""

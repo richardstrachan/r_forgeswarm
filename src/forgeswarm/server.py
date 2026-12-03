@@ -12,7 +12,7 @@ from typing import Optional
 
 from mcp.server.fastmcp import FastMCP
 
-from . import prompts, resources
+from . import prompts, resources, steering
 from .store import Store
 from .tools import checks, context, discussion, planning, retro, review, tasks, templates
 
@@ -29,6 +29,11 @@ Typical flow:
    resolve_discussion — the resolution becomes a binding recorded decision.
 6. get_task_graph / get_retrospective / the swarm:// resources show live
    project state and swarm performance at any time.
+7. get_frontier_brief is the bounded worker summary. Unverified posts stay
+   hidden until run_checks passes for that task. complete_task and
+   post_review(approve) require that passing check on the current iteration.
+8. On HTTP, humans steer with FORGESWARM_STEER_TOKEN at /steer/* . GET /
+   is the console.
 """
 
 
@@ -47,6 +52,7 @@ def create_server(
     retro.register(mcp, store)
     resources.register(mcp, store)
     prompts.register(mcp, store)
+    steering.register(mcp, store)
     return mcp
 
 
