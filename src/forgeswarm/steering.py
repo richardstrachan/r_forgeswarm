@@ -22,6 +22,7 @@ from starlette.responses import HTMLResponse, JSONResponse, Response
 
 from . import v3ops
 from .clock import domain_clock, test_mode_enabled
+from .federation import current as federation_runtime
 from .limits import HIGH_SIGNAL_TAG, NOISE_TAG
 from .store import Store, StoreError
 from .v3 import (
@@ -124,7 +125,12 @@ def _origin_allowed(request: Request) -> bool:
     if origin is None or origin == "":
         return True
     host = request.headers.get("host") or ""
-    return urlsplit(origin).netloc == host
+    if urlsplit(origin).netloc == host:
+        return True
+    try:
+        return origin in federation_runtime().config.allowed_origins
+    except Exception:
+        return False
 
 
 def _need_int(body: dict[str, Any], key: str) -> int:
@@ -260,6 +266,15 @@ def _render_dashboard(store: Store, nonce: str) -> str:
   <section data-testid="proposal-list"><ul>{proposals}</ul></section>
   <section data-testid="artifact-list"><ul>{artifacts}</ul></section>
   <pre data-testid="ledger-head">{html.escape(heads)}</pre>
+  <section data-testid="federation-panel">
+    <h2>Federation</h2>
+    <pre data-testid="fed-mode"></pre>
+    <pre data-testid="fed-donors-active"></pre>
+    <pre data-testid="fed-donors-quarantined"></pre>
+    <pre data-testid="fed-donors-revoked"></pre>
+    <pre data-testid="fed-invites-active"></pre>
+    <pre data-testid="fed-events-head"></pre>
+  </section>
   <section data-testid="routing">
     <h2>Routing</h2>
     <pre data-testid="routing-donor"></pre>
@@ -398,8 +413,27 @@ def _render_dashboard(store: Store, nonce: str) -> str:
         next.textContent = donors.map((row) => String((row.next_dispatch || {{}}).task_id || "")).join("\\n");
       }}
     }}
+    async function loadFederation() {{
+      const response = await fetch("/api/federation");
+      if (!response.ok) return;
+      const fed = await response.json();
+      const write = (id, value) => {{
+        const node = document.querySelector("[data-testid='" + id + "']");
+        if (node) node.textContent = value;
+      }};
+      const donors = fed.donors || {{}};
+      const invites = fed.invites || {{}};
+      const events = fed.events || {{}};
+      write("fed-mode", String(fed.mode || ""));
+      write("fed-donors-active", String(donors.active || 0));
+      write("fed-donors-quarantined", String(donors.quarantined || 0));
+      write("fed-donors-revoked", String(donors.revoked || 0));
+      write("fed-invites-active", String(invites.active || 0));
+      write("fed-events-head", String(events.head || ""));
+    }}
     loadState();
     loadRouting();
+    loadFederation();
   </script>
 </body>
 </html>
@@ -707,3 +741,7 @@ def register(mcp: FastMCP, store: Store) -> None:
             return {"now": domain_clock.advance(seconds)}
 
         route("/steer/_test/advance", "steer-test-advance", advance)
+
+    from .fedhttp import register_routes
+
+    register_routes(mcp)

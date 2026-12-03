@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextvars
 import hashlib
 import json
 import os
@@ -284,7 +285,16 @@ def donor_id_for_secret(store, secret: str) -> Optional[str]:
     return row["agent_id"]
 
 
+# Set by the v0.5 tool gate when a signed donor calls cast_vote / start_probe /
+# submit_probe. The request signature already proved possession of the secret.
+skip_donor_secret: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "forgeswarm_skip_donor_secret", default=False
+)
+
+
 def assert_donor_secret(store, agent_id: str, secret: str) -> None:
+    if skip_donor_secret.get():
+        return
     try:
         digest = hashlib.sha256(secret.encode("ascii")).hexdigest()
     except UnicodeEncodeError:

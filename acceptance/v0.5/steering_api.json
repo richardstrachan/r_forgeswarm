@@ -1,0 +1,37 @@
+{
+  "version": "0.5",
+  "description": "Steward and public HTTP surface added by ForgeSwarm v0.5. Bearer and CSRF rules match v0.3. Mode off returns 409 FEDERATION_DISABLED after the bearer check on steward federation routes.",
+  "csrf": {
+    "mismatch_status": 403,
+    "mismatch_code": "CSRF_ORIGIN"
+  },
+  "endpoints": [
+    {"method": "POST", "path": "/api/enroll", "auth": "invite", "since": "0.5"},
+    {"method": "GET", "path": "/api/federation", "auth": "none", "since": "0.5"},
+    {"method": "GET", "path": "/healthz", "auth": "none", "since": "0.5"},
+    {"method": "GET", "path": "/readyz", "auth": "none", "since": "0.5"},
+    {"method": "POST", "path": "/steer/invites", "auth": "steward", "since": "0.5"},
+    {"method": "GET", "path": "/steer/invites", "auth": "steward", "since": "0.5"},
+    {"method": "POST", "path": "/steer/invites/{id}/revoke", "auth": "steward", "since": "0.5"},
+    {"method": "POST", "path": "/steer/donor-revoke", "auth": "steward", "since": "0.5"},
+    {"method": "POST", "path": "/steer/donor-restore", "auth": "steward", "since": "0.5"},
+    {"method": "POST", "path": "/steer/donor-rate", "auth": "steward", "since": "0.5"},
+    {"method": "POST", "path": "/steer/federation", "auth": "steward", "since": "0.5"},
+    {"method": "GET", "path": "/steer/federation/events", "auth": "steward", "since": "0.5"},
+    {"method": "GET", "path": "/steer/federation/verify", "auth": "steward", "since": "0.5"},
+    {"method": "POST", "path": "/steer/_test/fail-ready", "auth": "steward", "since": "0.5"}
+  ],
+  "dashboard": {
+    "path": "/",
+    "federation_url": "/api/federation",
+    "panel_testid": "federation-panel",
+    "required_testids": [
+      "fed-mode",
+      "fed-donors-active",
+      "fed-donors-quarantined",
+      "fed-donors-revoked",
+      "fed-invites-active",
+      "fed-events-head"
+    ]
+  }
+}

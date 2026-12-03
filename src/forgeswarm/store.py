@@ -53,6 +53,7 @@ from .models import (
 )
 from .tokens import count_tokens, payload_key
 from .v3 import LEDGER_UNITS, TIER_WEIGHTS, V3_SCHEMA, install_immutability_triggers
+from .federation import install_v05_schema
 from .v4 import V4_SCHEMA, install_v4_triggers
 
 DEFAULT_LEASE_SECONDS = 900
@@ -260,6 +261,7 @@ class Store:
         add("donors", "tier_source", "TEXT NOT NULL DEFAULT 'default'")
         self._conn.executescript(V4_SCHEMA)
         install_v4_triggers(self._conn)
+        install_v05_schema(self._conn, add)
         self._conn.execute(
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_context_payload_unique"
             " ON context(project_id, payload_hash) WHERE payload_hash IS NOT NULL"
@@ -287,6 +289,10 @@ class Store:
                 raise
             else:
                 self._conn.commit()
+                try:
+                    self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                except sqlite3.Error:
+                    pass
         finally:
             self._lock.release()
             self._restrict_db_files()
@@ -516,6 +522,8 @@ class Store:
         d.pop("required_caps", None)
         d.pop("planned_by", None)
         d.pop("claimed_at", None)
+        d.pop("lease_iteration", None)
+        d.pop("lease_jti", None)
         return Task(**d)
 
     def create_task(
@@ -1622,6 +1630,13 @@ class Store:
                 "UPDATE tasks SET status='open', claimed_by=NULL, lease_expires_at=NULL,"
                 " check_failures=0, approach_failures=0, updated_at=? WHERE id=? AND status=?",
                 (_now(), task_id, EARLY_STOPPED_STATUS),
+            )
+            # early_stopped -> open does not trip tasks_v05_lease_epoch (claimed_by
+            # stays NULL and the new status is not a live claim). Bump the epoch here.
+            self._conn.execute(
+                "UPDATE tasks SET lease_iteration = lease_iteration + 1, lease_jti = NULL"
+                " WHERE id=?",
+                (task_id,),
             )
         return self.get_task(task_id)
 

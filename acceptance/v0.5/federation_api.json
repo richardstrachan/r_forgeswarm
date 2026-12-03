@@ -1,0 +1,31 @@
+{
+  "version": "0.5",
+  "method": "GET",
+  "path": "/api/federation",
+  "auth": "none",
+  "top_level_keys": [
+    "ok",
+    "mode",
+    "version",
+    "ready",
+    "signing_scheme",
+    "lease_scheme",
+    "skew_seconds",
+    "nonce_retention_seconds",
+    "require_https",
+    "trust_proxy",
+    "donors",
+    "invites",
+    "federated_projects",
+    "events",
+    "rejections"
+  ],
+  "signing_scheme": "FS-HMAC-SHA256-v1",
+  "lease_scheme": "fsl1",
+  "spec_version": "0.5",
+  "donor_keys": ["active", "quarantined", "revoked"],
+  "invite_keys": ["active"],
+  "event_keys": ["count", "head"],
+  "signing_headers": ["X-FS-Agent", "X-FS-Timestamp", "X-FS-Nonce", "X-FS-Signature"],
+  "notes": "Public like /api/state. Origin-checked. No secrets, never Access-Control-Allow-Origin *."
+}
