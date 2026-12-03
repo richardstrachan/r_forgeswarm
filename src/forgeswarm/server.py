@@ -15,7 +15,17 @@ from mcp.server.fastmcp import FastMCP
 
 from . import prompts, resources, steering
 from .store import Store
-from .tools import checks, context, discussion, planning, retro, review, tasks, templates
+from .tools import (
+    checks,
+    context,
+    discussion,
+    governance,
+    planning,
+    retro,
+    review,
+    tasks,
+    templates,
+)
 
 INSTRUCTIONS = """ForgeSwarm coordinates multiple AI agents doing software engineering work.
 
@@ -44,6 +54,7 @@ def create_server(
     store = Store(db_path)
     mcp = FastMCP("ForgeSwarm", instructions=INSTRUCTIONS, host=host, port=port)
     planning.register(mcp, store)
+    governance.register(mcp, store)
     tasks.register(mcp, store)
     context.register(mcp, store)
     review.register(mcp, store)

@@ -1,0 +1,224 @@
+{
+  "version": "0.3",
+  "description": "Frozen HTTP surface for ForgeSwarm v0.3. Served by `forgeswarm --transport http` on the same host and port as `/mcp`. v0.2 steering routes stay. Donor secrets and the steward token are distinct bearers. Cookies are ignored. No Access-Control-* header is ever sent.",
+  "auth": {
+    "steward": {
+      "type": "bearer",
+      "header": "Authorization",
+      "scheme": "Bearer",
+      "env": "FORGESWARM_STEER_TOKEN",
+      "compare": "exact",
+      "missing_or_invalid_status": 401,
+      "evaluated_before_body_validation": true,
+      "notes": "The scheme is case-sensitive. `bearer`, `BEARER`, and an empty token are 401."
+    },
+    "donor": {
+      "type": "bearer",
+      "header": "Authorization",
+      "scheme": "Bearer",
+      "secret": "one-time 64-lowercase-hex from register_donor",
+      "stored": "sha256 hex in donors.secret_sha256",
+      "missing_or_invalid_status": 401,
+      "steward_token_status": 403,
+      "steward_token_code": "ROLE_CONFUSION"
+    }
+  },
+  "csrf": {
+    "applies_to": "state-changing requests",
+    "rule": "If Origin is present, its netloc must equal the Host header.",
+    "missing_origin": "allowed",
+    "mismatch_status": 403,
+    "mismatch_code": "CSRF_ORIGIN"
+  },
+  "clock": {
+    "env": "FORGESWARM_TEST_MODE",
+    "enabled_value": "1",
+    "disabled": "route not registered"
+  },
+  "endpoints": [
+    {
+      "method": "POST",
+      "path": "/steer/tag",
+      "auth": "steward",
+      "since": "0.2"
+    },
+    {
+      "method": "POST",
+      "path": "/steer/pause",
+      "auth": "steward",
+      "since": "0.2"
+    },
+    {
+      "method": "POST",
+      "path": "/steer/resume",
+      "auth": "steward",
+      "since": "0.2"
+    },
+    {
+      "method": "POST",
+      "path": "/steer/redirect",
+      "auth": "steward",
+      "since": "0.2"
+    },
+    {
+      "method": "POST",
+      "path": "/steer/override-decision",
+      "auth": "steward",
+      "since": "0.2"
+    },
+    {
+      "method": "POST",
+      "path": "/steer/reopen-slice",
+      "auth": "steward",
+      "since": "0.2"
+    },
+    {
+      "method": "POST",
+      "path": "/steer/proposals",
+      "auth": "steward",
+      "since": "0.3",
+      "body": {
+        "project_id": "int",
+        "agent_id": "string",
+        "kind": ["note", "set_tier"],
+        "payload": "object"
+      },
+      "success_status": 200,
+      "success_json": {"ok": true},
+      "effect": "Creates a proposal as that existing donor and freezes the electorate. Same result shape as the create_proposal tool, plus ok."
+    },
+    {
+      "method": "GET",
+      "path": "/steer/proposals",
+      "auth": "steward",
+      "since": "0.3",
+      "query": {"project_id": "int"},
+      "success_status": 200,
+      "effect": "Lists proposals for the project. Each item matches list_proposals."
+    },
+    {
+      "method": "GET",
+      "path": "/steer/proposals/{id}",
+      "auth": "steward",
+      "since": "0.3",
+      "success_status": 200,
+      "effect": "One proposal, including the frozen electorate."
+    },
+    {
+      "method": "POST",
+      "path": "/steer/vote",
+      "auth": "donor",
+      "since": "0.3",
+      "body": {"proposal_id": "int", "choice": ["yes", "no"]},
+      "success_status": 200,
+      "effect": "The bearer secret selects the donor. The steward token is ROLE_CONFUSION and is not a vote. Same tally rules as cast_vote."
+    },
+    {
+      "method": "POST",
+      "path": "/steer/proposals/{id}/veto",
+      "auth": "steward",
+      "since": "0.3",
+      "success_status": 200,
+      "success_json": {"ok": true, "status": "vetoed"},
+      "effect": "Vetoes an open proposal without changing yes_weight or no_weight. A donor secret is 401."
+    },
+    {
+      "method": "GET",
+      "path": "/steer/audit",
+      "auth": "steward",
+      "since": "0.3",
+      "success_status": 200,
+      "effect": "Hash-chained audit entries, oldest first. Payloads are objects and never contain a donor secret."
+    },
+    {
+      "method": "GET",
+      "path": "/steer/audit/verify",
+      "auth": "steward",
+      "since": "0.3",
+      "success_status": 200,
+      "effect": "Recomputes the audit chain. {ok, entries, head}."
+    },
+    {
+      "method": "POST",
+      "path": "/steer/donor-tier",
+      "auth": "steward",
+      "since": "0.3",
+      "body": {"agent_id": "string", "tier": ["tier0", "tier1", "tier2"]},
+      "success_status": 200,
+      "success_json": {"ok": true},
+      "effect": "Assigns the donor tier, including tier2. Does not change weights already frozen into an open proposal."
+    },
+    {
+      "method": "GET",
+      "path": "/ledger",
+      "auth": "steward",
+      "since": "0.3",
+      "query": {"project_id": "int"},
+      "success_status": 200,
+      "effect": "Same entries, head, and total_units as get_ledger, plus ok."
+    },
+    {
+      "method": "POST",
+      "path": "/steer/_test/advance",
+      "auth": "steward",
+      "since": "0.3",
+      "body": {"seconds": "int"},
+      "success_status": 200,
+      "success_json": {"ok": true},
+      "effect": "Adds seconds to the frozen domain clock. Registered only when FORGESWARM_TEST_MODE=1. Otherwise 404."
+    },
+    {
+      "method": "PUT",
+      "path": "/artifacts/{sha}",
+      "auth": "none",
+      "since": "0.3",
+      "body": "raw bytes",
+      "success_status": 200,
+      "effect": "Stores the body only when sha256(body) equals the path sha. Idempotent. Does not by itself create a project artifact row."
+    },
+    {
+      "method": "GET",
+      "path": "/artifacts/{sha}",
+      "auth": "none",
+      "since": "0.3",
+      "success_status": 200,
+      "content_type_prefix": "application/octet-stream",
+      "effect": "Returns the raw blob. 404 ARTIFACT_NOT_FOUND when absent."
+    },
+    {
+      "method": "GET",
+      "path": "/api/state",
+      "auth": "none",
+      "since": "0.3",
+      "success_status": 200,
+      "content_type_prefix": "application/json",
+      "effect": "Console snapshot: projects, donors (no secrets), proposals, artifacts, refs. No blob bytes."
+    }
+  ],
+  "dashboard": {
+    "method": "GET",
+    "path": "/",
+    "auth": "none",
+    "success_status": 200,
+    "content_type_prefix": "text/html",
+    "csp": "per-request nonce on script-src and style-src; no external URLs",
+    "state_url": "/api/state",
+    "required_testids": [
+      "steer-tag-noise",
+      "steer-tag-high-signal",
+      "steer-pause",
+      "steer-resume",
+      "steer-redirect",
+      "steer-override-decision",
+      "steer-reopen-slice",
+      "frontier-brief",
+      "mission-board",
+      "proposal-list",
+      "donor-list",
+      "artifact-list",
+      "ledger-head",
+      "steer-veto",
+      "steer-donor-tier"
+    ]
+  }
+}

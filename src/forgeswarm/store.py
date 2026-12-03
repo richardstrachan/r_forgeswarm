@@ -15,11 +15,13 @@ import os
 import sqlite3
 import threading
 from contextlib import contextmanager
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Iterator, Optional
 
+from . import v3ops
 from .brief import one_line, render_frontier_brief
+from .clock import domain_clock
 from .limits import (
     BUDGET_EXCEEDED,
     CHECK_REQUIRED,
@@ -50,6 +52,7 @@ from .models import (
     Task,
 )
 from .tokens import count_tokens, payload_key
+from .v3 import LEDGER_UNITS, TIER_WEIGHTS, V3_SCHEMA, install_immutability_triggers
 
 DEFAULT_LEASE_SECONDS = 900
 
@@ -178,7 +181,12 @@ CREATE INDEX IF NOT EXISTS idx_checks_task_iter ON checks(task_id, iteration, ex
 
 
 def _now() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+    return domain_clock.now()
+
+
+def _lease_until(seconds: int) -> str:
+    base = datetime.fromisoformat(_now())
+    return (base + timedelta(seconds=seconds)).isoformat(timespec="seconds")
 
 
 def default_db_path() -> Path:
@@ -239,6 +247,12 @@ class Store:
         add("agents", "call_cap", "INTEGER")
         add("agents", "tokens_used", "INTEGER NOT NULL DEFAULT 0")
         add("agents", "calls_used", "INTEGER NOT NULL DEFAULT 0")
+        add("projects", "artifact_bytes", "INTEGER NOT NULL DEFAULT 0")
+        add("projects", "roster_id", "INTEGER")
+        add("tasks", "min_tier", "TEXT")
+        add("tasks", "required_caps", "TEXT NOT NULL DEFAULT '[]'")
+        self._conn.executescript(V3_SCHEMA)
+        install_immutability_triggers(self._conn)
         self._conn.execute(
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_context_payload_unique"
             " ON context(project_id, payload_hash) WHERE payload_hash IS NOT NULL"
@@ -446,10 +460,11 @@ class Store:
         mission_call_cap: Optional[int] = None,
     ) -> Project:
         with self._immediate():
+            roster = self._conn.execute("INSERT INTO roster DEFAULT VALUES")
             cur = self._conn.execute(
                 "INSERT INTO projects (goal, constraints, created_at, mission_token_cap,"
-                " mission_call_cap) VALUES (?, ?, ?, ?, ?)",
-                (goal, constraints, _now(), mission_token_cap, mission_call_cap),
+                " mission_call_cap, roster_id) VALUES (?, ?, ?, ?, ?, ?)",
+                (goal, constraints, _now(), mission_token_cap, mission_call_cap, roster.lastrowid),
             )
         return self.get_project(cur.lastrowid)
 
@@ -483,6 +498,8 @@ class Store:
         d["depends_on"] = deps
         d.pop("check_failures", None)
         d.pop("approach_failures", None)
+        d.pop("min_tier", None)
+        d.pop("required_caps", None)
         return Task(**d)
 
     def create_task(
@@ -493,18 +510,27 @@ class Store:
         role: str = "any",
         priority: int = 2,
         depends_on: Optional[list[int]] = None,
+        min_tier: Optional[str] = None,
+        required_caps: Optional[list[str]] = None,
     ) -> Task:
         self.get_project(project_id)
         self._ensure_writable(project_id)
         depends_on = depends_on or []
         for dep in depends_on:
             self.get_task(dep)
+        if min_tier is not None and min_tier not in TIER_WEIGHTS:
+            raise StoreError(f"min_tier must be one of {sorted(TIER_WEIGHTS)}.")
+        caps = list(required_caps or [])
         now = _now()
         with self._immediate():
             cur = self._conn.execute(
                 "INSERT INTO tasks (project_id, title, description, role, priority,"
-                " created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (project_id, title, description, role, priority, now, now),
+                " min_tier, required_caps, created_at, updated_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    project_id, title, description, role, priority, min_tier,
+                    json.dumps(caps), now, now,
+                ),
             )
             task_id = cur.lastrowid
             for dep in depends_on:
@@ -580,38 +606,80 @@ class Store:
         if not self._deps_done(task_id):
             pending = [d for d in task.depends_on if self.get_task(d).status != "done"]
             raise StoreError(f"Task {task_id} is not ready: dependencies {pending} are not done.")
-        lease = (
-            datetime.now(timezone.utc) + timedelta(seconds=lease_seconds)
-        ).isoformat(timespec="seconds")
+        lease = _lease_until(lease_seconds)
         ident = agent_id.strip() if isinstance(agent_id, str) else ""
+        claimant = ident or agent_id
+        frozen_claim = False
         with self._immediate():
-            caps = self._conn.execute(
-                "SELECT mission_token_cap, mission_call_cap FROM projects WHERE id=?",
-                (task.project_id,),
+            self._release_expired_leases_sql()
+            current = self._conn.execute(
+                "SELECT * FROM tasks WHERE id=?", (task_id,)
             ).fetchone()
-            mission_capped = caps is not None and (
-                caps["mission_token_cap"] is not None or caps["mission_call_cap"] is not None
-            )
-            if mission_capped:
-                registered = None
-                if ident:
-                    registered = self._conn.execute(
-                        "SELECT 1 FROM agents WHERE id=?", (ident,)
-                    ).fetchone()
-                if registered is None:
-                    who = ident or '""'
-                    raise StoreError(coded(
-                        BUDGET_EXCEEDED,
-                        f"agent {who} is not registered; claiming a capped mission"
-                        " requires register_agent",
-                    ))
-            cur = self._conn.execute(
-                "UPDATE tasks SET status='claimed', claimed_by=?, lease_expires_at=?,"
-                " updated_at=? WHERE id=? AND status='open'",
-                (ident or agent_id, lease, _now(), task_id),
-            )
-        if cur.rowcount != 1:  # another agent won the race between our check and the update
-            raise StoreError(f"Task {task_id} was claimed by another agent first.")
+            if current is None:
+                raise StoreError(f"No task with id {task_id}.")
+            project = self._conn.execute(
+                "SELECT paused, mission_token_cap, mission_call_cap FROM projects WHERE id=?",
+                (current["project_id"],),
+            ).fetchone()
+            if project is None:
+                raise StoreError(f"No project with id {current['project_id']}.")
+            if project["paused"]:
+                raise StoreError(coded(
+                    PAUSED, f"project {current['project_id']} is paused."
+                ))
+            if (
+                current["status"] == EARLY_STOPPED_STATUS
+                or current["approach_failures"] >= EARLY_STOP_K
+            ):
+                if current["status"] != EARLY_STOPPED_STATUS:
+                    self._freeze_task(task_id)
+                frozen_claim = True
+            else:
+                frozen_claim = False
+            if not frozen_claim:
+                if current["status"] != "open":
+                    holder = current["claimed_by"]
+                    raise StoreError(
+                        f"Task {task_id} is '{current['status']}'"
+                        + (f" (claimed by {holder})." if holder else ".")
+                    )
+                if not self._deps_done(task_id):
+                    pending = [
+                        dep for dep in task.depends_on if self.get_task(dep).status != "done"
+                    ]
+                    raise StoreError(
+                        f"Task {task_id} is not ready: dependencies {pending} are not done."
+                    )
+                mission_capped = (
+                    project["mission_token_cap"] is not None
+                    or project["mission_call_cap"] is not None
+                )
+                if mission_capped:
+                    registered = None
+                    if ident:
+                        registered = self._conn.execute(
+                            "SELECT 1 FROM agents WHERE id=?", (ident,)
+                        ).fetchone()
+                    if registered is None:
+                        who = ident or '""'
+                        raise StoreError(coded(
+                            BUDGET_EXCEEDED,
+                            f"agent {who} is not registered; claiming a capped mission"
+                            " requires register_agent",
+                        ))
+                cur = self._conn.execute(
+                    "UPDATE tasks SET status='claimed', claimed_by=?, lease_expires_at=?,"
+                    " updated_at=? WHERE id=? AND status='open'",
+                    (claimant, lease, _now(), task_id),
+                )
+                if cur.rowcount != 1:
+                    raise StoreError(f"Task {task_id} was claimed by another agent first.")
+                # Gate failures roll the claim back with the transaction.
+                v3ops.enforce_claim(self, current, claimant)
+        if frozen_claim:
+            raise StoreError(coded(
+                EARLY_STOP, f"task {task_id} is frozen until a human reopens it."
+            ))
         self.touch_agent(agent_id)
         return self.get_task(task_id)
 
@@ -636,9 +704,7 @@ class Store:
                 "update_task only moves between 'claimed' and 'in_progress'."
                 " Use submit_for_review or complete_task to finish a task."
             )
-        lease = (
-            datetime.now(timezone.utc) + timedelta(seconds=lease_seconds)
-        ).isoformat(timespec="seconds")
+        lease = _lease_until(lease_seconds)
         with self._immediate():
             self._conn.execute(
                 "UPDATE tasks SET status=COALESCE(?, status), lease_expires_at=?, updated_at=?"
@@ -1049,9 +1115,7 @@ class Store:
                     ))
                 review_id = cur.lastrowid
             else:
-                lease = (
-                    datetime.now(timezone.utc) + timedelta(seconds=DEFAULT_LEASE_SECONDS)
-                ).isoformat(timespec="seconds")
+                lease = _lease_until(DEFAULT_LEASE_SECONDS)
                 cur = self._conn.execute(
                     "INSERT INTO reviews (submission_id, task_id, verdict, comments, reviewer,"
                     " created_at) VALUES (?, ?, ?, ?, ?, ?)",
@@ -1072,6 +1136,15 @@ class Store:
                         EARLY_STOP, f"task {sub.task_id} is frozen until a human reopens it."
                     ))
                 review_id = cur.lastrowid
+            if not frozen:
+                v3ops.append_ledger(
+                    self,
+                    int(row["project_id"]),
+                    "review",
+                    LEDGER_UNITS["review"],
+                    reviewer,
+                    str(review_id),
+                )
         if frozen:
             raise StoreError(coded(
                 EARLY_STOP, f"task {sub.task_id} is frozen until a human reopens it."
@@ -1487,3 +1560,33 @@ class Store:
                 (_now(), task_id, EARLY_STOPPED_STATUS),
             )
         return self.get_task(task_id)
+
+    # ------------------------------------------------------------------ v0.3
+
+    def register_donor(self, agent_id: str, capabilities: Optional[list[str]] = None, **caps):
+        return v3ops.register_donor(self, agent_id, capabilities=capabilities, **caps)
+
+    def get_donor(self, agent_id: str) -> dict:
+        return v3ops.get_donor(self, agent_id)
+
+    def artifact_put(self, project_id: int, name: str, payload: bytes, agent_id: str) -> dict:
+        return v3ops.artifact_put(self, project_id, name, payload, agent_id)
+
+    def artifact_promote(self, project_id: int, ref: str, artifact_id: int, agent_id: str, **kw):
+        return v3ops.artifact_promote(self, project_id, ref, artifact_id, agent_id, **kw)
+
+    def artifact_refs(self, project_id: int) -> list[dict]:
+        return v3ops.artifact_refs(self, project_id)
+
+    def create_proposal(self, project_id: int, agent_id: str, kind: str, payload: dict) -> dict:
+        return v3ops.create_proposal(self, project_id, agent_id, kind, payload)
+
+    def cast_vote(self, proposal_id: int, agent_id: str, secret: str, choice: str) -> dict:
+        v3ops.assert_donor_secret(self, agent_id, secret)
+        return v3ops.cast_vote(self, proposal_id, agent_id, choice)
+
+    def get_ledger(self, project_id: int) -> dict:
+        return v3ops.get_ledger(self, project_id)
+
+    def verify_ledger(self, project_id: int) -> dict:
+        return v3ops.verify_ledger(self, project_id)
