@@ -9,6 +9,7 @@ reviewers judge real check results instead of an agent's claim that
 
 from __future__ import annotations
 
+import asyncio
 import os
 import shlex
 import shutil
@@ -57,9 +58,35 @@ def _truncate(text: str) -> str:
     return text[:MAX_OUTPUT_CHARS] + f"\n... [truncated, {len(text)} chars total]"
 
 
+def _execute(argv: list[str], workdir: Path, timeout_seconds: int) -> tuple[int, str, str, float]:
+    """Run a verification command off the ASGI thread."""
+    start = time.monotonic()
+    try:
+        proc = subprocess.run(
+            argv,
+            cwd=str(workdir),
+            capture_output=True,
+            text=True,
+            timeout=timeout_seconds,
+            shell=False,
+            env=scrubbed_child_env(),
+        )
+        exit_code, stdout, stderr = proc.returncode, proc.stdout, proc.stderr
+    except subprocess.TimeoutExpired as exc:
+        exit_code = -1
+        stdout = (
+            exc.stdout.decode(errors="replace")
+            if isinstance(exc.stdout, bytes)
+            else (exc.stdout or "")
+        )
+        stderr = f"Timed out after {timeout_seconds}s."
+    duration = round(time.monotonic() - start, 2)
+    return exit_code, stdout, stderr, duration
+
+
 def register(mcp: FastMCP, store: Store) -> None:
     @mcp.tool()
-    def run_checks(
+    async def run_checks(
         task_id: int,
         command: str,
         cwd: str,
@@ -103,25 +130,12 @@ def register(mcp: FastMCP, store: Store) -> None:
         if not workdir.is_dir():
             raise StoreError(f"cwd '{cwd}' is not a directory.")
 
-        start = time.monotonic()
         try:
-            proc = subprocess.run(
-                argv,
-                cwd=str(workdir),
-                capture_output=True,
-                text=True,
-                timeout=timeout_seconds,
-                shell=False,
-                env=scrubbed_child_env(),
+            exit_code, stdout, stderr, duration = await asyncio.to_thread(
+                _execute, argv, workdir, timeout_seconds
             )
-            exit_code, stdout, stderr = proc.returncode, proc.stdout, proc.stderr
-        except subprocess.TimeoutExpired as e:
-            exit_code = -1
-            stdout = (e.stdout or b"").decode(errors="replace") if isinstance(e.stdout, bytes) else (e.stdout or "")
-            stderr = f"Timed out after {timeout_seconds}s."
         except FileNotFoundError:
             raise StoreError(f"Executable '{argv[0]}' not found on this machine.")
-        duration = round(time.monotonic() - start, 2)
 
         record = store.record_check(
             task_id, command=command, exit_code=exit_code,

@@ -23,6 +23,14 @@ class PlannedTask(BaseModel):
         default_factory=list,
         description="Zero-based indexes of earlier tasks IN THIS PLAN that must finish first.",
     )
+    min_tier: Optional[str] = Field(
+        default=None,
+        description="Optional donor tier floor: tier0, tier1, or tier2. Omit for no tier gate.",
+    )
+    required_caps: list[str] = Field(
+        default_factory=list,
+        description="Capabilities a donor must have to claim this task.",
+    )
 
     @field_validator("depends_on", mode="before")
     @classmethod
@@ -88,6 +96,8 @@ def register(mcp: FastMCP, store: Store) -> None:
                     role=t.role,
                     priority=t.priority,
                     depends_on=deps,
+                    min_tier=t.min_tier,
+                    required_caps=t.required_caps,
                 )
             )
         return {

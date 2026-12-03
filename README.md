@@ -47,26 +47,21 @@ pytest   # 20 tests, including end-to-end MCP client sessions
 forgeswarm
 ```
 
-## v0.2 acceptance contract
+## v0.2 and v0.3 acceptance contracts
 
-`acceptance/v0.2/` is the locked Mission #1 (self-bootstrap) contract. CI checks
-`acceptance/v0.2/MANIFEST.sha256` before anything else, so a byte change in that
-directory has to update the manifest in the same commit. The v0.1 seed
-(`ebae2ab`) stays the frozen baseline: this suite does not change
-`src/forgeswarm/` or `tests/`.
-
-`pytest` and `pytest tests/` do not collect it. Run it as its own command. On
-the v0.1 server the suite is expected to fail except for the HTTP claim/lease
-tests, the frozen tokenizer checks, the steering-spec shape check, and the
-no-LLM hub-vs-solo harness. Those failures are the v0.2 contract, not a
-broken checkout.
+`acceptance/v0.2/` and `acceptance/v0.3/` are locked contracts. CI checks both
+`MANIFEST.sha256` files before the tests, and a byte change in either directory
+has to update that directory's manifest in the same commit.
 
 ```bash
 sha256sum -c acceptance/v0.2/MANIFEST.sha256
-pytest tests/ -q                         # 20 v0.1 baseline tests
-pytest --collect-only acceptance/v0.2/   # must collect with no import errors
-pytest acceptance/v0.2/                  # separate command until v0.2 is built
+sha256sum -c acceptance/v0.3/MANIFEST.sha256
+pytest tests/ acceptance/v0.2/ acceptance/v0.3/ -q
 ```
+
+v0.3 adds a content-addressed artifact store, donor routing with quotas and a
+hash-chained ledger, weighted proposals, and the console at `GET /`.
+`python -m forgeswarm.bench --agents 2` runs the live multi-agent loop.
 
 `acceptance/v0.2/token_budget.py` is the only tokenizer the budget assertions
 use (whitespace and punctuation split, no tiktoken). `steering_api.json` is
