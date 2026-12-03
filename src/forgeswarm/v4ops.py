@@ -1342,37 +1342,43 @@ def claim_next_task(store, agent_id: str, project_id: int, lease_seconds: int) -
                         ).fetchone()
                     if registered is None:
                         who = ident or '""'
-                        _fail(
+                        # Commit the lease release above. Raising here would
+                        # roll the abandon penalty back with the transaction.
+                        error = (
                             BUDGET_EXCEEDED,
                             f"agent {who} is not registered; claiming a capped mission"
                             " requires register_agent",
                         )
-                cur = store._conn.execute(
-                    "UPDATE tasks SET status='claimed', claimed_by=?, lease_expires_at=?,"
-                    " claimed_at=?, updated_at=? WHERE id=? AND status='open'",
-                    (agent_id, lease, now, now, task_id),
-                )
-                if cur.rowcount != 1:
-                    # The row was an expired claim we just released, or it lost a race.
+                if error is None:
                     cur = store._conn.execute(
                         "UPDATE tasks SET status='claimed', claimed_by=?, lease_expires_at=?,"
                         " claimed_at=?, updated_at=? WHERE id=? AND status='open'",
                         (agent_id, lease, now, now, task_id),
                     )
-                if cur.rowcount != 1:
-                    error = (NO_ELIGIBLE_TASK, "open=0 blocked=0 tier=0 caps=0 calibration=0")
-                else:
-                    current = store._conn.execute(
-                        "SELECT * FROM tasks WHERE id=?", (task_id,)
-                    ).fetchone()
-                    enforce_claim(store, current, agent_id)
-                    logged = store._conn.execute(
-                        "INSERT INTO dispatch_log (project_id, task_id, agent_id, role,"
-                        " affinity, candidates, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                        (project_id, task_id, agent_id, role, affinity, candidates, now),
-                    )
-                    dispatch_id = int(logged.lastrowid)
-                    task_payload = store.get_task(task_id).model_dump()
+                    if cur.rowcount != 1:
+                        # The row was an expired claim we just released, or it lost a race.
+                        cur = store._conn.execute(
+                            "UPDATE tasks SET status='claimed', claimed_by=?, lease_expires_at=?,"
+                            " claimed_at=?, updated_at=? WHERE id=? AND status='open'",
+                            (agent_id, lease, now, now, task_id),
+                        )
+                    if cur.rowcount != 1:
+                        error = (
+                            NO_ELIGIBLE_TASK,
+                            "open=0 blocked=0 tier=0 caps=0 calibration=0",
+                        )
+                    else:
+                        current = store._conn.execute(
+                            "SELECT * FROM tasks WHERE id=?", (task_id,)
+                        ).fetchone()
+                        enforce_claim(store, current, agent_id)
+                        logged = store._conn.execute(
+                            "INSERT INTO dispatch_log (project_id, task_id, agent_id, role,"
+                            " affinity, candidates, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                            (project_id, task_id, agent_id, role, affinity, candidates, now),
+                        )
+                        dispatch_id = int(logged.lastrowid)
+                        task_payload = store.get_task(task_id).model_dump()
     if error is not None:
         code, detail = error
         if code is None:

@@ -294,6 +294,33 @@ def test_claim_next_rejects_unregistered_agent_on_capped_mission(
     store.close()
 
 
+def test_budget_refusal_keeps_the_expired_lease_abandon(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setenv("FORGESWARM_TEST_MODE", "1")
+    store = Store(tmp_path / "abandon-budget.db")
+    open_project = store.create_project("uncapped")
+    capped = store.create_project("capped", mission_call_cap=4)
+    donor = store.register_donor("worker")
+    _calibrate(store, "worker", donor["secret"])
+    expired = store.create_task(open_project.id, "expiring", role="implementer")
+    held = store.claim_task(expired.id, "worker", lease_seconds=30)
+    assert held.status == "claimed"
+    blocked = store.create_task(capped.id, "needs-registration", role="implementer")
+    domain_clock.advance(31)
+    with pytest.raises(StoreError, match="BUDGET_EXCEEDED"):
+        v4ops.claim_next_task(store, "worker", capped.id, 900)
+    assert store.get_task(expired.id).status == "open"
+    assert store.get_task(blocked.id).status == "open"
+    assert store.get_donor("worker")["calls_used"] == 1
+    abandons = store._conn.execute(
+        "SELECT kind, penalty FROM role_events WHERE agent_id='worker' AND kind='abandon'"
+    ).fetchall()
+    assert len(abandons) == 1
+    assert int(abandons[0]["penalty"]) == 50
+    store.close()
+
+
 def test_any_role_events_use_the_dispatch_role(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("FORGESWARM_TEST_MODE", "1")
     store = Store(tmp_path / "any.db")
