@@ -7,6 +7,7 @@ prompt group, and runs over stdio (default) or streamable HTTP.
 from __future__ import annotations
 
 import argparse
+import os
 from pathlib import Path
 from typing import Optional
 
@@ -75,7 +76,21 @@ def main() -> None:
         default=None,
         help="SQLite db path (default: ~/.forgeswarm/forgeswarm.db or $FORGESWARM_DB).",
     )
+    parser.add_argument(
+        "--steer-token-file",
+        type=Path,
+        default=None,
+        help="File containing the steering bearer token. Falls back to"
+        " FORGESWARM_STEER_TOKEN_FILE, then FORGESWARM_STEER_TOKEN.",
+    )
     args = parser.parse_args()
+
+    # Capture the token, then drop it from os.environ so later children do not
+    # inherit it. The original process image can still be read by the same UID
+    # via /proc/<pid>/environ; dropping privileges is not available here.
+    file_arg = str(args.steer_token_file) if args.steer_token_file else None
+    steering.configure_token(steering.resolve_token(file_arg))
+    os.environ.pop("FORGESWARM_STEER_TOKEN", None)
 
     mcp = create_server(db_path=args.db, host=args.host, port=args.port)
     if args.transport == "http":

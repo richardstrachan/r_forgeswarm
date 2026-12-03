@@ -7,8 +7,10 @@ body is validated. ``GET /`` is public.
 
 from __future__ import annotations
 
+import hmac
 import html
 import os
+from pathlib import Path
 from typing import Any, Callable
 
 from mcp.server.fastmcp import FastMCP
@@ -19,19 +21,45 @@ from .limits import HIGH_SIGNAL_TAG, NOISE_TAG
 from .store import Store, StoreError
 
 _SIGNAL_TAGS = (NOISE_TAG, HIGH_SIGNAL_TAG)
+_configured_token: str | None = None
+_token_configured = False
 
 
-def _authorized(request: Request) -> bool:
-    expected = os.environ.get("FORGESWARM_STEER_TOKEN")
-    if not expected:
-        return False
-    header = request.headers.get("authorization")
-    if not header:
+def configure_token(token: str | None) -> None:
+    """Remember the steering token outside the process environment."""
+    global _configured_token, _token_configured
+    _configured_token = token or None
+    _token_configured = True
+
+
+def resolve_token(file_path: str | None = None) -> str | None:
+    """Load the steering token from a file, else from the environment."""
+    path = file_path or os.environ.get("FORGESWARM_STEER_TOKEN_FILE")
+    if path:
+        text = Path(path).read_text(encoding="utf-8").strip()
+        return text or None
+    env_token = os.environ.get("FORGESWARM_STEER_TOKEN")
+    return env_token or None
+
+
+def expected_token() -> str | None:
+    if _token_configured:
+        return _configured_token
+    return resolve_token()
+
+
+def bearer_matches(header: str | None, expected: str | None) -> bool:
+    if not expected or not header:
         return False
     prefix = "Bearer "
     if not header.startswith(prefix):
         return False
-    return header[len(prefix):] == expected
+    provided = header[len(prefix):]
+    return hmac.compare_digest(provided, expected)
+
+
+def _authorized(request: Request) -> bool:
+    return bearer_matches(request.headers.get("authorization"), expected_token())
 
 
 def _need_int(body: dict[str, Any], key: str) -> int:
