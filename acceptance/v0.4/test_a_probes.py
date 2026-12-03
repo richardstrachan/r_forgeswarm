@@ -294,7 +294,7 @@ async def _a08(tmp_path: Path) -> None:
     # Item 2 edges are alpha->charlie and bravo->delta. This order honors both
     # edges and is not the lexicographic minimum.
     valid = "bravo,alpha,delta,charlie,echo,foxtrot"
-    assert item_scores("planner", oracle, [valid, "nope", "nope"])[0] == 500
+    assert item_scores("planner", oracle, ["nope", "nope", valid])[2] == 500
     assert item_scores("planner", oracle, ["nope", valid, valid])[0] == 0
     with start_http_server(tmp_path / "swarm.db") as server:
         async with http_mcp_session(server.mcp_url) as session:
@@ -312,11 +312,11 @@ async def _a08(tmp_path: Path) -> None:
                 probe_id=opened["probe_id"],
                 agent_id="probe-golden",
                 secret=donor["secret"],
-                answers=[valid, "nope", "zz"],
+                answers=["nope", "zz", valid],
             )
-            assert graded["item_scores"][0] == 500
+            assert graded["item_scores"][0] == 0
             assert graded["item_scores"][1] == 0
-            assert graded["item_scores"][2] == 0
+            assert graded["item_scores"][2] == 500
 
 
 def test_a09_second_submit_is_closed(tmp_path: Path) -> None:
