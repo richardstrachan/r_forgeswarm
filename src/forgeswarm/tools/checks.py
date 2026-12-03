@@ -182,9 +182,15 @@ def register(mcp: FastMCP, store: Store) -> None:
         except FileNotFoundError:
             raise StoreError(f"Executable '{argv[0]}' not found on this machine.")
 
+        latency_ms = int(duration * 1000)
+        if latency_ms < 1:
+            latency_ms = 1
+        if latency_ms > 120_000:
+            latency_ms = 120_000
         record = store.record_check(
             task_id, command=command, exit_code=exit_code,
             stdout=_truncate(stdout), stderr=_truncate(stderr), duration_seconds=duration,
+            latency_ms=latency_ms,
         )
         return {
             "check_id": record.id,
