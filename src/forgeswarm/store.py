@@ -1209,7 +1209,7 @@ class Store:
 
     def record_check(
         self, task_id: int, command: str, exit_code: int, stdout: str, stderr: str,
-        duration_seconds: float, latency_ms: int = 1,
+        duration_seconds: float, latency_ms: int = 0,
     ) -> CheckRun:
         self.get_task(task_id)
         now = _now()

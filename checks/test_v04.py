@@ -7,15 +7,17 @@ from pathlib import Path
 
 import pytest
 
-from forgeswarm import v4, v4ops
+from forgeswarm import v3ops, v4, v4ops
 from forgeswarm.clock import domain_clock
-from forgeswarm.store import Store
+from forgeswarm.store import Store, StoreError
 from forgeswarm.v4 import (
     ABANDON_PENALTY,
     COOLDOWN_SECONDS,
+    add_seconds,
     gen_items,
     grade,
     item_scores,
+    score_events,
     score_role,
 )
 
@@ -235,4 +237,136 @@ def test_pin_blocks_auto_demote(tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
         v4ops.release_pin(store, "worker")
     assert COOLDOWN_SECONDS == 3600
     assert ABANDON_PENALTY == 50
+    store.close()
+
+
+def _calibrate(store: Store, agent_id: str, secret: str, role: str = "implementer") -> None:
+    oracle = gen_items(agent_id, role, 1)
+    opened = v4ops.start_probe(store, agent_id, secret, role)
+    graded = v4ops.submit_probe(
+        store,
+        opened["probe_id"],
+        agent_id,
+        secret,
+        [item["expected"] for item in oracle],
+    )
+    assert graded["passed"] is True
+
+
+def test_check_latency_is_not_clipped(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("FORGESWARM_TEST_MODE", "1")
+    store = Store(tmp_path / "latency.db")
+    project = store.create_project("latency")
+    store.register_donor("worker")
+    quick = store.create_task(project.id, "quick", role="implementer")
+    slow = store.create_task(project.id, "slow", role="implementer")
+    store.claim_task(quick.id, "worker")
+    store.claim_task(slow.id, "worker", lease_seconds=3600)
+    store.record_check(quick.id, "python -c pass", 0, "", "", 0.0, latency_ms=0)
+    store.record_check(slow.id, "python -c pass", 0, "", "", 240.0, latency_ms=240_000)
+    events = store._conn.execute(
+        "SELECT * FROM role_events WHERE agent_id='worker' AND kind='check_pass' ORDER BY id"
+    ).fetchall()
+    assert [int(row["latency_ms"]) for row in events] == [0, 240_000]
+    assert score_role(score_events([events[0]]))["eff"] == 500
+    assert score_role(score_events([events[1]]))["eff"] == 500
+    store.close()
+
+
+def test_claim_next_rejects_unregistered_agent_on_capped_mission(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setenv("FORGESWARM_TEST_MODE", "1")
+    store = Store(tmp_path / "cap.db")
+    project = store.create_project("capped", mission_call_cap=4)
+    donor = store.register_donor("worker")
+    _calibrate(store, "worker", donor["secret"])
+    task = store.create_task(project.id, "slice", role="implementer")
+    with pytest.raises(StoreError, match="BUDGET_EXCEEDED"):
+        v4ops.claim_next_task(store, "worker", project.id, 900)
+    assert store.get_task(task.id).status == "open"
+    assert store.get_donor("worker")["calls_used"] == 0
+    store.register_agent("worker", role="implementer")
+    claimed = v4ops.claim_next_task(store, "worker", project.id, 900)
+    assert claimed["task"]["id"] == task.id
+    assert claimed["task"]["status"] == "claimed"
+    assert store.get_donor("worker")["calls_used"] == 1
+    store.close()
+
+
+def test_any_role_events_use_the_dispatch_role(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("FORGESWARM_TEST_MODE", "1")
+    store = Store(tmp_path / "any.db")
+    project = store.create_project("any")
+    donor = store.register_donor("worker")
+    store.register_donor("reviewer")
+    _calibrate(store, "worker", donor["secret"], "implementer")
+    v3ops.set_donor_tier(store, "worker", "tier1", pin_ttl_seconds=0)
+    checked = store.create_task(project.id, "checked", role="any")
+    claimed = v4ops.claim_next_task(store, "worker", project.id, 900)
+    assert claimed["role"] == "implementer"
+    assert claimed["task"]["id"] == checked.id
+    store.record_check(checked.id, "python -c pass", 0, "", "", 0.05, latency_ms=50)
+    roles = [
+        row["role"]
+        for row in store._conn.execute(
+            "SELECT role, kind FROM role_events WHERE agent_id='worker' AND kind='check_pass'"
+        ).fetchall()
+    ]
+    assert roles == ["implementer"]
+
+    abandoned = store.create_task(project.id, "abandoned", role="any")
+    left = v4ops.claim_next_task(store, "worker", project.id, 30)
+    assert left["task"]["id"] == abandoned.id
+    domain_clock.advance(31)
+    store.list_tasks(project.id)
+    abandon_roles = [
+        row["role"]
+        for row in store._conn.execute(
+            "SELECT role FROM role_events WHERE agent_id='worker' AND kind='abandon'"
+        ).fetchall()
+    ]
+    assert abandon_roles == ["implementer"]
+
+    reviewed = store.create_task(project.id, "reviewed", role="any", priority=1)
+    held = v4ops.claim_next_task(store, "worker", project.id, 3600)
+    assert held["task"]["id"] == reviewed.id
+    first = store.submit_for_review(reviewed.id, "worker", "first draft")
+    store.post_review(first.id, "reviewer", "request_changes", "redo")
+    store.submit_for_review(reviewed.id, "worker", "second draft")
+    kinds = {
+        row["kind"]: row["role"]
+        for row in store._conn.execute(
+            "SELECT kind, role FROM role_events WHERE agent_id='worker'"
+            " AND kind IN ('retry', 'review_changes')"
+        ).fetchall()
+    }
+    assert kinds["retry"] == "implementer"
+    assert kinds["review_changes"] == "implementer"
+    store.close()
+
+
+def test_manual_pin_release_starts_cooldown(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("FORGESWARM_TEST_MODE", "1")
+    store = Store(tmp_path / "cool.db")
+    project = store.create_project("cool")
+    donor = store.register_donor("worker")
+    _calibrate(store, "worker", donor["secret"])
+    for index in range(10):
+        task = store.create_task(project.id, f"pass-{index}", role="implementer")
+        store.claim_task(task.id, "worker", lease_seconds=3600)
+        store.record_check(task.id, "python -c pass", 0, "", "", 0.05, latency_ms=50)
+    assert store.get_donor("worker")["tier"] == "tier1"
+    domain_clock.advance(COOLDOWN_SECONDS)
+    v3ops.set_donor_tier(store, "worker", "tier0", pin_ttl_seconds=0)
+    assert store.get_donor("worker")["tier"] == "tier0"
+    released_at = domain_clock.now()
+    v4ops.release_pin(store, "worker")
+    cooldown = store._conn.execute(
+        "SELECT cooldown_until FROM tier_state WHERE agent_id='worker'"
+    ).fetchone()["cooldown_until"]
+    assert cooldown == add_seconds(released_at, COOLDOWN_SECONDS)
+    view = v4ops.evaluate_tiers(store, "worker")
+    assert store.get_donor("worker")["tier"] == "tier0"
+    assert view["next_eval"]["reason"] == "cooldown"
     store.close()

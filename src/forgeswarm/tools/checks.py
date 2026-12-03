@@ -175,6 +175,7 @@ def register(mcp: FastMCP, store: Store) -> None:
         if not workdir.is_dir():
             raise StoreError(f"cwd '{cwd}' is not a directory.")
 
+        started = time.monotonic()
         try:
             exit_code, stdout, stderr, duration = await asyncio.to_thread(
                 _execute, argv, workdir, timeout_seconds
@@ -182,11 +183,11 @@ def register(mcp: FastMCP, store: Store) -> None:
         except FileNotFoundError:
             raise StoreError(f"Executable '{argv[0]}' not found on this machine.")
 
-        latency_ms = int(duration * 1000)
-        if latency_ms < 1:
-            latency_ms = 1
-        if latency_ms > 120_000:
-            latency_ms = 120_000
+        # Real elapsed milliseconds. 0 is stored as 0 so scoring omits it.
+        # Values above the 120s baseline stay large so efficiency is penalized.
+        latency_ms = int((time.monotonic() - started) * 1000)
+        if latency_ms < 0:
+            latency_ms = 0
         record = store.record_check(
             task_id, command=command, exit_code=exit_code,
             stdout=_truncate(stdout), stderr=_truncate(stderr), duration_seconds=duration,

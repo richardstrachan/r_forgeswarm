@@ -12,7 +12,7 @@ import json
 from typing import Any, Optional
 
 from .clock import domain_clock
-from .limits import EARLY_STOP_K, EARLY_STOPPED_STATUS, PAUSED, coded
+from .limits import BUDGET_EXCEEDED, EARLY_STOP_K, EARLY_STOPPED_STATUS, PAUSED, coded
 from .tokens import count_tokens
 from .v3 import (
     AGENT_UNKNOWN,
@@ -528,6 +528,7 @@ def release_pin(store, agent_id: str) -> dict:
         else:
             pin_id = int(row["id"])
             _release_pin_row(store, pin_id, now)
+            _set_cooldown_locked(store, agent_id, add_seconds(now, COOLDOWN_SECONDS))
     if missing:
         _fail(PIN_NOT_FOUND, f"no active pin for {agent_id}")
     return {"agent_id": agent_id, "pin_id": pin_id, "released": True}
@@ -788,6 +789,25 @@ def submit_probe(store, probe_id: int, agent_id: str, secret: str, answers: obje
 # ----------------------------------------------------------------- scoring hooks
 
 
+def _scored_role(store, task_row, agent_id: str) -> str:
+    """Role recorded on score events.
+
+    ``claim_next_task`` may run a ``role='any'`` task as planner, implementer,
+    or reviewer. Later checks, abandons, retries, and author reviews keep that
+    chosen role so the sample lands in a scored bucket.
+    """
+    role = task_row["role"] or "any"
+    if role != "any":
+        return role
+    row = store._conn.execute(
+        "SELECT role FROM dispatch_log WHERE task_id=? AND agent_id=? ORDER BY id DESC LIMIT 1",
+        (int(task_row["id"]), agent_id),
+    ).fetchone()
+    if row is not None and row["role"] in ROLES:
+        return row["role"]
+    return role
+
+
 def note_check_locked(
     store,
     task_row,
@@ -808,16 +828,12 @@ def note_check_locked(
         " WHERE c.task_id=? AND c.iteration=? AND re.kind=?",
         (int(task_row["id"]), int(task_row["iteration"]), kind),
     ).fetchone()["n"]
+    scored_role = _scored_role(store, task_row, agent_id)
     if int(prior) < cap:
-        measured = int(latency_ms)
-        if measured < 1:
-            measured = 1
-        if measured > 120_000:
-            measured = 120_000
         append_event_locked(
             store,
             agent_id=agent_id,
-            role=task_row["role"],
+            role=scored_role,
             project_id=int(task_row["project_id"]),
             kind=kind,
             source_kind="check",
@@ -826,14 +842,14 @@ def note_check_locked(
             weight=CHECK_WEIGHT,
             penalty=0,
             tokens=0,
-            latency_ms=measured,
+            latency_ms=int(latency_ms),
             counterparty="",
         )
     if will_freeze:
         append_event_locked(
             store,
             agent_id=agent_id,
-            role=task_row["role"],
+            role=scored_role,
             project_id=int(task_row["project_id"]),
             kind="early_stop",
             source_kind="task",
@@ -856,7 +872,7 @@ def note_retry_locked(store, task_row, submission_id: int, agent_id: str) -> Non
     append_event_locked(
         store,
         agent_id=agent_id,
-        role=task_row["role"],
+        role=_scored_role(store, task_row, agent_id),
         project_id=int(task_row["project_id"]),
         kind="retry",
         source_kind="submission",
@@ -909,7 +925,7 @@ def note_review_locked(
         append_event_locked(
             store,
             agent_id=author,
-            role=task_row["role"],
+            role=_scored_role(store, task_row, author),
             project_id=project_id,
             kind=kind,
             source_kind="review",
@@ -951,7 +967,7 @@ def note_abandon_locked(store, task_row) -> None:
     append_event_locked(
         store,
         agent_id=agent_id,
-        role=task_row["role"],
+        role=_scored_role(store, task_row, agent_id),
         project_id=int(task_row["project_id"]),
         kind="abandon",
         source_kind="lease",
@@ -1309,6 +1325,28 @@ def claim_next_task(store, agent_id: str, project_id: int, lease_seconds: int) -
 
                 lease = _lease_until(int(lease_seconds))
                 now = _now()
+                caps = store._conn.execute(
+                    "SELECT mission_token_cap, mission_call_cap FROM projects WHERE id=?",
+                    (project_id,),
+                ).fetchone()
+                mission_capped = (
+                    caps["mission_token_cap"] is not None
+                    or caps["mission_call_cap"] is not None
+                )
+                if mission_capped:
+                    ident = agent_id.strip() if isinstance(agent_id, str) else ""
+                    registered = None
+                    if ident:
+                        registered = store._conn.execute(
+                            "SELECT 1 FROM agents WHERE id=?", (ident,)
+                        ).fetchone()
+                    if registered is None:
+                        who = ident or '""'
+                        _fail(
+                            BUDGET_EXCEEDED,
+                            f"agent {who} is not registered; claiming a capped mission"
+                            " requires register_agent",
+                        )
                 cur = store._conn.execute(
                     "UPDATE tasks SET status='claimed', claimed_by=?, lease_expires_at=?,"
                     " claimed_at=?, updated_at=? WHERE id=? AND status='open'",
