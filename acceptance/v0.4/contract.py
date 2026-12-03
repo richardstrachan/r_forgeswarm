@@ -253,7 +253,9 @@ V04_TOOL_SCHEMA = {
 BASE_COMMIT = "c83e11596ac74faab34eafa6a3f6f7817bc971b0"
 V02_MANIFEST_SHA256 = "a34042c1ebd0fbe5df8f15b26355bcf1e064b2da1a8835a744572b41217f0cff"
 V03_MANIFEST_SHA256 = "30e44c1fc5a166c9f34795ac4010148881775f77cbc196862a48a8583473b4be"
-SPEC_SHA256 = "7cffcadd895636254896c3fefa58c4350c37215392adead2804d2322cd533b65"
+# Author's sha256 of the source spec/v0.4 prose. The normative oracle is the
+# tests plus probe_ref.py; SPEC.md records the locked decisions.
+PUBLISHED_SPEC_SHA256 = "7cffcadd895636254896c3fefa58c4350c37215392adead2804d2322cd533b65"
 
 STATE_KEYS = ("projects", "donors", "proposals", "artifacts", "refs", "ledgers")
 ROUTING_TOP_KEYS = ("constants", "score_head", "dispatch_count", "donors")
