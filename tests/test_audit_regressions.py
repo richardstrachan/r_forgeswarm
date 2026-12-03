@@ -212,6 +212,44 @@ def test_register_cannot_loosen_caps_and_unknown_agents_cannot_spend(store):
     assert calls == 0
 
 
+def test_blank_author_cannot_spend_a_capped_mission(store):
+    project = store.create_project("capped", mission_call_cap=5)
+    for author in ("", "   "):
+        with pytest.raises(StoreError, match="registered agent_id"):
+            store.save_context(project.id, "k", "anon-post", author=author)
+    assert store.search_context(project.id, "anon-post") == []
+    calls = store._conn.execute(
+        "SELECT calls_used FROM projects WHERE id=?", (project.id,)
+    ).fetchone()["calls_used"]
+    assert calls == 0
+    open_project = store.create_project("uncapped")
+    saved = store.save_context(open_project.id, "note", "still-ok", author="")
+    assert saved.content == "still-ok"
+
+
+def test_claim_does_not_mint_an_uncapped_agent(store):
+    project = store.create_project("capped", mission_token_cap=100)
+    task = store.create_task(project.id, "slice")
+    with pytest.raises(StoreError, match="not registered"):
+        store.claim_task(task.id, "ghost")
+    assert store.get_task(task.id).status == "open"
+    assert store.get_task(task.id).claimed_by is None
+    assert all(agent.id != "ghost" for agent in store.list_agents())
+    with pytest.raises(StoreError, match="not registered"):
+        store.save_context(project.id, "k", "ghost-post", author="ghost")
+    assert store.search_context(project.id, "ghost-post") == []
+    calls = store._conn.execute(
+        "SELECT calls_used FROM projects WHERE id=?", (project.id,)
+    ).fetchone()["calls_used"]
+    assert calls == 0
+    # Uncapped missions still let an unregistered worker claim a slice.
+    open_project = store.create_project("uncapped")
+    open_task = store.create_task(open_project.id, "free")
+    claimed = store.claim_task(open_task.id, "ghost")
+    assert claimed.claimed_by == "ghost"
+    assert all(agent.id != "ghost" for agent in store.list_agents())
+
+
 def test_stale_passing_check_cannot_complete_the_next_iteration(store):
     _project, task = _project_with_task(store)
     store.claim_task(task.id, "impl-1")

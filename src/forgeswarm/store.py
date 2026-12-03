@@ -322,17 +322,23 @@ class Store:
         mission_capped = (
             project["mission_call_cap"] is not None or project["mission_token_cap"] is not None
         )
+        ident = agent_id.strip() if isinstance(agent_id, str) else ""
         agent = None
-        if agent_id:
+        if mission_capped and not ident:
+            raise StoreError(coded(
+                BUDGET_EXCEEDED,
+                "metered writes on a capped mission require a registered agent_id",
+            ))
+        if ident:
             agent = self._conn.execute(
                 "SELECT token_cap, call_cap, tokens_used, calls_used FROM agents WHERE id=?",
-                (agent_id,),
+                (ident,),
             ).fetchone()
             if agent is None:
                 if mission_capped:
                     raise StoreError(coded(
                         BUDGET_EXCEEDED,
-                        f"agent {agent_id} is not registered; metered writes on a capped"
+                        f"agent {ident} is not registered; metered writes on a capped"
                         " mission require register_agent",
                     ))
             else:
@@ -356,7 +362,7 @@ class Store:
         if agent is not None:
             self._conn.execute(
                 "UPDATE agents SET calls_used=calls_used+1, tokens_used=tokens_used+? WHERE id=?",
-                (tokens, agent_id),
+                (tokens, ident),
             )
 
     def _freeze_task(self, task_id: int) -> None:
@@ -577,11 +583,32 @@ class Store:
         lease = (
             datetime.now(timezone.utc) + timedelta(seconds=lease_seconds)
         ).isoformat(timespec="seconds")
+        ident = agent_id.strip() if isinstance(agent_id, str) else ""
         with self._immediate():
+            caps = self._conn.execute(
+                "SELECT mission_token_cap, mission_call_cap FROM projects WHERE id=?",
+                (task.project_id,),
+            ).fetchone()
+            mission_capped = caps is not None and (
+                caps["mission_token_cap"] is not None or caps["mission_call_cap"] is not None
+            )
+            if mission_capped:
+                registered = None
+                if ident:
+                    registered = self._conn.execute(
+                        "SELECT 1 FROM agents WHERE id=?", (ident,)
+                    ).fetchone()
+                if registered is None:
+                    who = ident or '""'
+                    raise StoreError(coded(
+                        BUDGET_EXCEEDED,
+                        f"agent {who} is not registered; claiming a capped mission"
+                        " requires register_agent",
+                    ))
             cur = self._conn.execute(
                 "UPDATE tasks SET status='claimed', claimed_by=?, lease_expires_at=?,"
                 " updated_at=? WHERE id=? AND status='open'",
-                (agent_id, lease, _now(), task_id),
+                (ident or agent_id, lease, _now(), task_id),
             )
         if cur.rowcount != 1:  # another agent won the race between our check and the update
             raise StoreError(f"Task {task_id} was claimed by another agent first.")
@@ -1139,11 +1166,18 @@ class Store:
         return Agent(**dict(row))
 
     def touch_agent(self, agent_id: str) -> None:
+        """Refresh last_seen for an agent that already registered.
+
+        Claiming or posting must not insert an unknown agent with NULL caps.
+        That row would skip personal limits and spend a capped mission budget.
+        """
+        ident = agent_id.strip() if isinstance(agent_id, str) else ""
+        if not ident:
+            return
         with self._immediate():
             self._conn.execute(
-                "INSERT INTO agents (id, last_seen) VALUES (?, ?)"
-                " ON CONFLICT (id) DO UPDATE SET last_seen=excluded.last_seen",
-                (agent_id, _now()),
+                "UPDATE agents SET last_seen=? WHERE id=?",
+                (_now(), ident),
             )
 
     def list_agents(self) -> list[Agent]:
