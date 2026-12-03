@@ -1,0 +1,96 @@
+{
+  "version": "0.2",
+  "description": "Frozen HTTP steering contract. Served by `forgeswarm --transport http` on the same host and port as the MCP endpoint (`/mcp`).",
+  "auth": {
+    "type": "bearer",
+    "header": "Authorization",
+    "scheme": "Bearer",
+    "env": "FORGESWARM_STEER_TOKEN",
+    "compare": "exact",
+    "missing_or_invalid_status": 401,
+    "evaluated_before_body_validation": true
+  },
+  "endpoints": [
+    {
+      "method": "POST",
+      "path": "/steer/tag",
+      "auth": true,
+      "body": {
+        "project_id": "int",
+        "entry_id": "int",
+        "tag": ["noise", "high-signal"]
+      },
+      "success_status": 200,
+      "success_json": {"ok": true},
+      "effect": "noise is omitted from get_frontier_brief and worker search_context. high-signal context is kept ahead of untagged context when the brief is over budget."
+    },
+    {
+      "method": "POST",
+      "path": "/steer/pause",
+      "auth": true,
+      "body": {"project_id": "int"},
+      "success_status": 200,
+      "success_json": {"ok": true},
+      "effect": "Worker writes on this project fail with PAUSED until resume. Reads stay available. Other projects are not paused."
+    },
+    {
+      "method": "POST",
+      "path": "/steer/resume",
+      "auth": true,
+      "body": {"project_id": "int"},
+      "success_status": 200,
+      "success_json": {"ok": true},
+      "effect": "Clears pause for this project."
+    },
+    {
+      "method": "POST",
+      "path": "/steer/redirect",
+      "auth": true,
+      "body": {"project_id": "int", "instruction": "string"},
+      "success_status": 200,
+      "success_json": {"ok": true},
+      "effect": "instruction replaces the steering line of get_frontier_brief for this project. The instruction is a single line."
+    },
+    {
+      "method": "POST",
+      "path": "/steer/override-decision",
+      "auth": true,
+      "body": {
+        "project_id": "int",
+        "decision_id": "int",
+        "decision": "string",
+        "rationale": "string"
+      },
+      "success_status": 200,
+      "success_json": {"ok": true},
+      "effect": "Updates that decision row in place. list_decisions and get_frontier_brief show the new text and not the old text."
+    },
+    {
+      "method": "POST",
+      "path": "/steer/reopen-slice",
+      "auth": true,
+      "body": {"project_id": "int", "task_id": "int"},
+      "success_status": 200,
+      "success_json": {"ok": true},
+      "effect": "An early_stopped task returns to open, its failure streak resets, and a worker may claim it."
+    }
+  ],
+  "dashboard": {
+    "method": "GET",
+    "path": "/",
+    "auth": false,
+    "success_status": 200,
+    "content_type_prefix": "text/html",
+    "required_testids": [
+      "steer-tag-noise",
+      "steer-tag-high-signal",
+      "steer-pause",
+      "steer-resume",
+      "steer-redirect",
+      "steer-override-decision",
+      "steer-reopen-slice",
+      "frontier-brief",
+      "mission-board"
+    ]
+  }
+}

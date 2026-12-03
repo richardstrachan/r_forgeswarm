@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from typing import Optional
 
 from mcp.server.fastmcp import FastMCP
 from pydantic import BaseModel, Field, field_validator
@@ -39,14 +40,26 @@ class PlannedTask(BaseModel):
 
 def register(mcp: FastMCP, store: Store) -> None:
     @mcp.tool()
-    def create_project(goal: str, constraints: str = "") -> Project:
+    def create_project(
+        goal: str,
+        constraints: str = "",
+        mission_token_cap: Optional[int] = None,
+        mission_call_cap: Optional[int] = None,
+    ) -> Project:
         """Register a new engineering goal and get a project id.
 
         Call this once per goal, then decompose it with submit_plan.
         `constraints` holds non-negotiables (stack, deadline, style rules)
-        that every agent should respect.
+        that every agent should respect. `mission_token_cap` and
+        `mission_call_cap` limit metered writes (save_context content and
+        record_decision text). Omit either cap for unlimited.
         """
-        return store.create_project(goal=goal, constraints=constraints)
+        return store.create_project(
+            goal=goal,
+            constraints=constraints,
+            mission_token_cap=mission_token_cap,
+            mission_call_cap=mission_call_cap,
+        )
 
     @mcp.tool()
     def submit_plan(project_id: int, tasks: list[PlannedTask]) -> dict:
@@ -88,13 +101,23 @@ def register(mcp: FastMCP, store: Store) -> None:
         return store.list_projects()
 
     @mcp.tool()
-    def register_agent(agent_id: str, role: str = "any", capabilities: str = "") -> dict:
+    def register_agent(
+        agent_id: str,
+        role: str = "any",
+        capabilities: str = "",
+        token_cap: Optional[int] = None,
+        call_cap: Optional[int] = None,
+    ) -> dict:
         """Introduce yourself to the swarm. Call once at startup.
 
         Pick a stable, unique agent_id (e.g. 'impl-1', 'reviewer-claude') and
         use the same id in every later call: claims, submissions and reviews
         are attributed to it, and self-review is rejected based on it.
+        `token_cap` and `call_cap` bound this agent's metered writes. Omit
+        either cap for unlimited.
         """
-        agent = store.register_agent(agent_id, role=role, capabilities=capabilities)
+        agent = store.register_agent(
+            agent_id, role=role, capabilities=capabilities, token_cap=token_cap, call_cap=call_cap
+        )
         others = [a.model_dump() for a in store.list_agents() if a.id != agent_id]
         return {"registered": agent.model_dump(), "other_agents": others}

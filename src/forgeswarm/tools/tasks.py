@@ -59,13 +59,16 @@ def register(mcp: FastMCP, store: Store) -> None:
     def complete_task(
         task_id: int, agent_id: str, summary: str, artifacts: Optional[list[str]] = None
     ) -> Task:
-        """Mark your claimed task done WITHOUT review (for trivial/mechanical tasks).
+        """Mark your claimed task done without peer review.
 
-        For anything substantive, prefer submit_for_review so another agent
-        checks the work. `summary` is what future briefings will show to agents
-        whose tasks depend on this one — write it for them.
+        A passing run_checks on this task's current iteration is required.
+        `summary` is what future briefings will show to agents whose tasks
+        depend on this one — write it for them. For anything substantive,
+        prefer submit_for_review so another agent checks the work.
         """
-        return store.complete_task(task_id, agent_id, summary=summary, artifacts=artifacts)
+        return store.complete_task(
+            task_id, agent_id, summary=summary, artifacts=artifacts, require_check=True
+        )
 
     @mcp.tool()
     def get_task_graph(project_id: int) -> dict:

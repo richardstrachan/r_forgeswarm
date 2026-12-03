@@ -56,6 +56,11 @@ def register(mcp: FastMCP, store: Store) -> None:
         """The project's decision log (ADR-style)."""
         return _dump([d.model_dump() for d in store.list_decisions(project_id)])
 
+    @mcp.resource("swarm://project/{project_id}/frontier-brief")
+    def project_frontier_brief(project_id: int) -> str:
+        """Cache-stable worker frontier brief. Same text as get_frontier_brief."""
+        return store.frontier_brief(project_id)
+
     @mcp.resource("swarm://project/{project_id}/discussions")
     def project_discussions(project_id: int) -> str:
         """Discussions on a project, including every posted position."""

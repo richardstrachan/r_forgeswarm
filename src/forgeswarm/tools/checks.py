@@ -9,7 +9,9 @@ reviewers judge real check results instead of an agent's claim that
 
 from __future__ import annotations
 
+import os
 import shlex
+import shutil
 import subprocess
 import time
 from pathlib import Path
@@ -29,6 +31,26 @@ MAX_OUTPUT_CHARS = 20_000
 MAX_TIMEOUT = 600
 
 
+# The child must not inherit swarm secrets. Windows needs a few system
+# variables or Python cannot start; they are not credentials.
+_CHILD_ENV_KEYS = ("PATH", "HOME", "LANG", "LC_ALL", "TMPDIR")
+_WINDOWS_ENV_KEYS = ("SYSTEMROOT", "WINDIR", "PATHEXT", "COMSPEC", "TEMP", "TMP")
+
+
+def scrubbed_child_env() -> dict[str, str]:
+    """Environment passed to verification commands."""
+    env = {key: os.environ[key] for key in _CHILD_ENV_KEYS if os.environ.get(key)}
+    if os.name == "nt":
+        for key in _WINDOWS_ENV_KEYS:
+            if os.environ.get(key) and key not in env:
+                env[key] = os.environ[key]
+        if "TMPDIR" not in env:
+            env["TMPDIR"] = env.get("TEMP") or env.get("TMP") or ""
+            if not env["TMPDIR"]:
+                env.pop("TMPDIR", None)
+    return env
+
+
 def _truncate(text: str) -> str:
     if len(text) <= MAX_OUTPUT_CHARS:
         return text
@@ -37,7 +59,13 @@ def _truncate(text: str) -> str:
 
 def register(mcp: FastMCP, store: Store) -> None:
     @mcp.tool()
-    def run_checks(task_id: int, command: str, cwd: str, timeout_seconds: int = 120) -> dict:
+    def run_checks(
+        task_id: int,
+        command: str,
+        cwd: str,
+        timeout_seconds: int = 120,
+        agent_id: str = "",
+    ) -> dict:
         """Run an allowlisted verification command (tests/linters/builds) for a task.
 
         Allowed executables: pytest, python, uv, pip, ruff, mypy, black, flake8,
@@ -47,8 +75,14 @@ def register(mcp: FastMCP, store: Store) -> None:
         Include the relevant output in your submit_for_review content.
         """
         timeout_seconds = min(max(1, timeout_seconds), MAX_TIMEOUT)
+        if "\x00" in command or "\n" in command or "\r" in command:
+            raise StoreError("Command contains a forbidden control character.")
+        if "://" in command.lower():
+            raise StoreError(
+                "run_checks does not fetch remote URLs. Pass a local verification command."
+            )
         # POSIX-style splitting so quoted args work; put paths in `cwd`, not the command.
-        argv = shlex.split(command)
+        argv = shlex.split(command, posix=True)
         if not argv:
             raise StoreError("Empty command.")
         exe = Path(argv[0]).name.lower().removesuffix(".exe")
@@ -57,7 +91,15 @@ def register(mcp: FastMCP, store: Store) -> None:
                 f"'{exe}' is not in the allowlist {sorted(ALLOWED_COMMANDS)}."
                 " run_checks is for verification commands only."
             )
-        workdir = Path(cwd)
+        # Some images only ship python3. Keep the recorded command unchanged.
+        resolved = shutil.which(argv[0])
+        if resolved is None and exe == "python":
+            resolved = shutil.which("python3")
+        if resolved is None:
+            raise StoreError(f"Executable '{argv[0]}' not found on this machine.")
+        argv[0] = resolved
+        store.assert_can_run_checks(task_id, agent_id)
+        workdir = Path(cwd).resolve()
         if not workdir.is_dir():
             raise StoreError(f"cwd '{cwd}' is not a directory.")
 
@@ -70,6 +112,7 @@ def register(mcp: FastMCP, store: Store) -> None:
                 text=True,
                 timeout=timeout_seconds,
                 shell=False,
+                env=scrubbed_child_env(),
             )
             exit_code, stdout, stderr = proc.returncode, proc.stdout, proc.stderr
         except subprocess.TimeoutExpired as e:

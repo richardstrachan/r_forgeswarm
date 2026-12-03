@@ -80,6 +80,8 @@ async def main() -> None:
             await call(session, "save_context", project_id=project["id"],
                        key="cli-design", content="pomo start [--minutes 25] / pomo stats",
                        tags=[f"task-{ids[0]}"], agent_id="impl-1")
+            await call(session, "run_checks", task_id=ids[0],
+                       command="python -c \"print('ok')\"", cwd=str(Path.cwd()))
             await call(session, "complete_task", task_id=ids[0], agent_id="impl-1",
                        summary="CLI design: pomo start [--minutes 25] / pomo stats")
 
@@ -104,12 +106,16 @@ async def main() -> None:
 
             await call(session, "submit_for_review", task_id=ids[1], agent_id="impl-1",
                        content="timer loop v2: SIGINT handled, countdown display")
+            await call(session, "run_checks", task_id=ids[1],
+                       command="python -c \"print('ok')\"", cwd=str(Path.cwd()))
             queue = await call(session, "get_review_queue", project_id=project["id"])
             await call(session, "post_review", submission_id=queue[0]["id"],
                        agent_id="reviewer-1", verdict="approve")
 
             step("Finish the docs task and check the board")
             await call(session, "claim_task", task_id=ids[2], agent_id="impl-1")
+            await call(session, "run_checks", task_id=ids[2],
+                       command="python -c \"print('ok')\"", cwd=str(Path.cwd()))
             await call(session, "complete_task", task_id=ids[2], agent_id="impl-1",
                        summary="README with usage examples")
 

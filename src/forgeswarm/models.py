@@ -10,7 +10,9 @@ from typing import Literal, Optional
 
 from pydantic import BaseModel, Field
 
-TaskStatus = Literal["open", "claimed", "in_progress", "in_review", "done"]
+TaskStatus = Literal[
+    "open", "claimed", "in_progress", "in_review", "done", "early_stopped"
+]
 Verdict = Literal["approve", "request_changes"]
 
 
@@ -20,6 +22,12 @@ class Project(BaseModel):
     constraints: str = ""
     status: Literal["active", "done", "archived"] = "active"
     created_at: str
+    mission_token_cap: Optional[int] = None
+    mission_call_cap: Optional[int] = None
+    tokens_used: int = 0
+    calls_used: int = 0
+    paused: bool = False
+    steering: str = ""
 
 
 class Task(BaseModel):
@@ -48,6 +56,9 @@ class ContextEntry(BaseModel):
     tags: list[str] = Field(default_factory=list)
     author: str = ""
     updated_at: str
+    task_id: Optional[int] = None
+    verified: bool = False
+    iteration: int = 0
 
 
 class Decision(BaseModel):
@@ -114,6 +125,10 @@ class Agent(BaseModel):
     role: str = "any"
     capabilities: str = ""
     last_seen: str
+    token_cap: Optional[int] = None
+    call_cap: Optional[int] = None
+    tokens_used: int = 0
+    calls_used: int = 0
 
 
 class Briefing(BaseModel):

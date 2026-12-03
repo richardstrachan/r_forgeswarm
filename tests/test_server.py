@@ -61,6 +61,10 @@ async def test_full_swarm_workflow_over_mcp(server, tmp_path):
         await call(session, "claim_task", task_id=design_id, agent_id="impl-1")
         await call(session, "save_context", project_id=project["id"], key="design-note",
                    content="single module", agent_id="impl-1")
+        # v0.2 closes the unchecked complete/approve bypass. The workflow is
+        # otherwise the same: a passing check is the evidence those calls need.
+        await call(session, "run_checks", task_id=design_id,
+                   command="python -c \"print('ok')\"", cwd=str(tmp_path))
         await call(session, "complete_task", task_id=design_id, agent_id="impl-1",
                    summary="design done: single module")
 
@@ -71,6 +75,8 @@ async def test_full_swarm_workflow_over_mcp(server, tmp_path):
 
         await call(session, "submit_for_review", task_id=impl_id, agent_id="impl-1",
                    content="the diff", self_assessment="looks fine")
+        await call(session, "run_checks", task_id=impl_id,
+                   command="python -c \"print('ok')\"", cwd=str(tmp_path))
         queue = await call(session, "get_review_queue", project_id=project["id"])
         await call(session, "post_review", submission_id=queue[0]["id"],
                    agent_id="reviewer-1", verdict="approve")

@@ -7,12 +7,13 @@ prompt group, and runs over stdio (default) or streamable HTTP.
 from __future__ import annotations
 
 import argparse
+import os
 from pathlib import Path
 from typing import Optional
 
 from mcp.server.fastmcp import FastMCP
 
-from . import prompts, resources
+from . import prompts, resources, steering
 from .store import Store
 from .tools import checks, context, discussion, planning, retro, review, tasks, templates
 
@@ -29,6 +30,11 @@ Typical flow:
    resolve_discussion — the resolution becomes a binding recorded decision.
 6. get_task_graph / get_retrospective / the swarm:// resources show live
    project state and swarm performance at any time.
+7. get_frontier_brief is the bounded worker summary. Unverified posts stay
+   hidden until run_checks passes for that task. complete_task and
+   post_review(approve) require that passing check on the current iteration.
+8. On HTTP, humans steer with FORGESWARM_STEER_TOKEN at /steer/* . GET /
+   is the console.
 """
 
 
@@ -47,6 +53,7 @@ def create_server(
     retro.register(mcp, store)
     resources.register(mcp, store)
     prompts.register(mcp, store)
+    steering.register(mcp, store)
     return mcp
 
 
@@ -69,7 +76,21 @@ def main() -> None:
         default=None,
         help="SQLite db path (default: ~/.forgeswarm/forgeswarm.db or $FORGESWARM_DB).",
     )
+    parser.add_argument(
+        "--steer-token-file",
+        type=Path,
+        default=None,
+        help="File containing the steering bearer token. Falls back to"
+        " FORGESWARM_STEER_TOKEN_FILE, then FORGESWARM_STEER_TOKEN.",
+    )
     args = parser.parse_args()
+
+    # Capture the token, then drop it from os.environ so later children do not
+    # inherit it. The original process image can still be read by the same UID
+    # via /proc/<pid>/environ; dropping privileges is not available here.
+    file_arg = str(args.steer_token_file) if args.steer_token_file else None
+    steering.configure_token(steering.resolve_token(file_arg))
+    os.environ.pop("FORGESWARM_STEER_TOKEN", None)
 
     mcp = create_server(db_path=args.db, host=args.host, port=args.port)
     if args.transport == "http":
