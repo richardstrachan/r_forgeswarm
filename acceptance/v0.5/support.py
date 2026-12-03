@@ -47,6 +47,49 @@ def _nested_assertion(exc: BaseException) -> AssertionError | None:
     return None
 
 
+def _walk_exceptions(exc: BaseException):
+    yield exc
+    if isinstance(exc, BaseExceptionGroup):
+        for child in exc.exceptions:
+            yield from _walk_exceptions(child)
+    cause = exc.__cause__
+    if cause is not None and cause is not exc:
+        yield from _walk_exceptions(cause)
+
+
+def _transport_only(exc: BaseException) -> bool:
+    if isinstance(exc, BaseExceptionGroup):
+        return all(_transport_only(child) for child in exc.exceptions)
+    name = type(exc).__name__
+    if name in {
+        "CancelledError",
+        "HTTPStatusError",
+        "RequestError",
+        "StreamError",
+        "RemoteProtocolError",
+        "StreamableHTTPError",
+        "ReadError",
+        "WriteError",
+    }:
+        return True
+    return hasattr(exc, "response")
+
+
+def _format_http_failure(exc: BaseException) -> str:
+    parts = [f"{type(exc).__name__}: {exc}"]
+    for item in _walk_exceptions(exc):
+        response = getattr(item, "response", None)
+        if response is None:
+            continue
+        retry = response.headers.get("retry-after")
+        try:
+            snippet = response.text[:180]
+        except Exception:
+            snippet = ""
+        parts.append(f"HTTP {response.status_code} Retry-After={retry} body={snippet}")
+    return "; ".join(parts)
+
+
 def tool_text(result: Any) -> str:
     chunks: list[str] = []
     for block in result.content or []:
@@ -133,12 +176,22 @@ class CountingClient(httpx.AsyncClient):
         super().__init__(*args, **kwargs)
         self.calls = 0
         self.last: tuple[str, str, dict[str, str], bytes] | None = None
+        self.last_response: httpx.Response | None = None
+        # First denied response, captured after Auth has signed the request.
+        self.denied: tuple[tuple[str, str, dict[str, str], bytes], httpx.Response] | None = None
 
     async def send(self, request: httpx.Request, *args: Any, **kwargs: Any) -> httpx.Response:
         self.calls += 1
-        body = request.content if isinstance(request.content, bytes) else bytes(request.content or b"")
-        self.last = (request.method, str(request.url), dict(request.headers), body)
-        return await super().send(request, *args, **kwargs)
+        response = await super().send(request, *args, **kwargs)
+        sent = response.request
+        body = sent.content if isinstance(sent.content, bytes) else bytes(sent.content or b"")
+        headers = {key: value for key, value in sent.headers.items()}
+        self.last = (sent.method, str(sent.url), headers, body)
+        self.last_response = response
+        if response.status_code == 429 and self.denied is None:
+            await response.aread()
+            self.denied = (self.last, response)
+        return response
 
 
 @asynccontextmanager
@@ -153,21 +206,31 @@ async def http_mcp_session(
     if client is None:
         timeout = httpx.Timeout(30.0, read=60.0)
         client = CountingClient(timeout=timeout, auth=signer, headers=headers)
+    phase = "setup"
     try:
         if owns:
             await client.__aenter__()
         async with streamable_http_client(mcp_url, http_client=client) as (read, write, _sid):
             async with ClientSession(read, write) as session:
                 await session.initialize()
+                phase = "body"
                 yield session
+                phase = "cleanup"
     except BaseException as exc:
-        found = _nested_assertion(exc)
-        if isinstance(exc, AssertionError):
+        if isinstance(exc, (AssertionError, GeneratorExit, KeyboardInterrupt, SystemExit)):
             raise
+        found = _nested_assertion(exc)
         if found is not None:
             raise found from exc
+        # Closing the stream after a non-2xx response re-raises that HTTP
+        # error from the transport task group. The response is already on the
+        # client (status, body, Retry-After); do not replace it with a generic
+        # session failure.
+        if phase != "setup" and _transport_only(exc):
+            return
+        detail = _format_http_failure(exc)
         if isinstance(exc, Exception):
-            raise AssertionError(f"MCP session failed: {type(exc).__name__}: {exc}") from exc
+            raise AssertionError(f"MCP session failed: {detail}") from exc
         raise
     finally:
         if owns:

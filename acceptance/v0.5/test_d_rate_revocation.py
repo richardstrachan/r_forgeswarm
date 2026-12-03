@@ -22,6 +22,7 @@ from contract import (
     chain_head,
 )
 from support import (
+    CountingClient,
     advance,
     assert_code,
     assert_http_code,
@@ -48,7 +49,6 @@ from support import (
     steer_post,
     task_row,
 )
-import httpx
 
 
 def _set_rate(server, agent_id: str, burst, interval) -> None:
@@ -168,19 +168,16 @@ async def _d03(tmp_path: Path) -> None:
         secret = bytes.fromhex(enrolled["donor_secret"])
         _set_rate(server, "donor-a", 1, 30)
 
-        class Refill(httpx.AsyncClient):
+        class Refill(CountingClient):
             def __init__(self) -> None:
                 super().__init__(timeout=30.0, auth=signer_for(server, secret, "donor-a"))
                 self.refill = True
                 self.sent = 0
-                self.last = None
 
             async def send(self, request, *args, **kwargs):
                 if self.sent and self.refill:
                     advance(server, 30)
                 self.sent += 1
-                body = request.content if isinstance(request.content, bytes) else bytes(request.content or b"")
-                self.last = (request.method, str(request.url), dict(request.headers), body)
                 return await super().send(request, *args, **kwargs)
 
         client = Refill()
@@ -190,13 +187,20 @@ async def _d03(tmp_path: Path) -> None:
                 client.refill = False
                 try:
                     await invoke(session, "claim_task", task_id=created[1]["id"], agent_id="donor-a")
-                except AssertionError as exc:
-                    assert "429" in str(exc) or RATE_LIMITED in str(exc)
-        assert task_row(db, created[1]["id"])["status"] == "open"
-        assert client.last is not None
-        method, url, headers, body = client.last
+                except AssertionError:
+                    pass
+        assert client.denied is not None, "rate-limited response was not captured"
+        captured, limited = client.denied
+        assert limited.status_code == 429
+        retry_after = limited.headers["retry-after"]
+        assert retry_after.isdigit()
+        payload = limited.json()
+        assert payload["code"] == RATE_LIMITED
+        assert retry_after == str(payload["retry_after"])
+        method, url, headers, body = captured
         resent = replay(server, method, url.split(server.base_url, 1)[-1], headers, body)
         assert_http_code(resent, 401, REPLAY_DETECTED)
+        assert task_row(db, created[1]["id"])["status"] == "open"
         for _ in range(40):
             response = http_request(server.base_url, "GET", "/steer/invites", token=server.token)
             assert response.status_code == 200
@@ -697,12 +701,8 @@ def test_d13_federation_ops_do_not_touch_audit_or_ledger(tmp_path: Path) -> None
 async def _flow(db: Path, *, federate: bool) -> tuple[list[str], list[tuple]]:
     with start_http_server(db, mode="optional") as server:
         async with http_mcp_session(server.mcp_url) as session:
-            if federate:
-                create_invite(server)
-            donor = await register_donor(session, "local-donor")
-            if federate:
-                enroll_ok(server, create_invite(server)["invite_token"], "fed-donor")
             project = await create_project(session, "same")
+            donor = await register_donor(session, "local-donor")
             proposal = await call(
                 session,
                 "create_proposal",
@@ -711,6 +711,9 @@ async def _flow(db: Path, *, federate: bool) -> tuple[list[str], list[tuple]]:
                 kind="note",
                 payload={"text": "n"},
             )
+            if federate:
+                create_invite(server)
+                enroll_ok(server, create_invite(server)["invite_token"], "fed-donor")
             if federate:
                 assert_ok(
                     steer_post(

@@ -455,11 +455,19 @@ async def _b12(tmp_path: Path) -> None:
 
 
 def result_code_not_unauthorized(result) -> bool:
-    from support import result_code, tool_text
+    """Steward calls may succeed with a ``rejections`` counter named UNAUTHORIZED.
 
-    if result_code(result) == UNAUTHORIZED:
+    Only a failed tool call whose error is that code is a gate denial.
+    """
+    if not result.isError:
+        return True
+    structured = result.structuredContent if isinstance(result.structuredContent, dict) else {}
+    if structured.get("code") == UNAUTHORIZED:
         return False
-    return UNAUTHORIZED not in tool_text(result)
+    from support import tool_text
+
+    text = tool_text(result).lstrip()
+    return not text.startswith(f"{UNAUTHORIZED}:")
 
 
 def test_b13_pruned_nonce_can_be_reused(tmp_path: Path) -> None:
