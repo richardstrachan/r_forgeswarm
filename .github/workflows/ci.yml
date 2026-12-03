@@ -29,6 +29,7 @@ jobs:
       - run: pip install -e ".[dev]"
       - run: ruff check
       - run: pytest tests/ -q
+      - run: pytest checks/test_v04.py -q
       - run: pytest acceptance/v0.2/ -q
       - run: pytest acceptance/v0.3/ -q
       - run: pytest acceptance/v0.4/ -q
