@@ -14,6 +14,9 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          # v0.4 test_f01 diffs tests/ and acceptance/v0.2|v0.3 against c83e115.
+          fetch-depth: 0
       - name: Verify acceptance manifests
         shell: bash
         run: |
