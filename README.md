@@ -47,6 +47,32 @@ pytest   # 20 tests, including end-to-end MCP client sessions
 forgeswarm
 ```
 
+## v0.2 acceptance contract
+
+`acceptance/v0.2/` is the locked Mission #1 (self-bootstrap) contract. CI checks
+`acceptance/v0.2/MANIFEST.sha256` before anything else, so a byte change in that
+directory has to update the manifest in the same commit. The v0.1 seed
+(`ebae2ab`) stays the frozen baseline: this suite does not change
+`src/forgeswarm/` or `tests/`.
+
+`pytest` and `pytest tests/` do not collect it. Run it as its own command. On
+the v0.1 server the suite is expected to fail except for the HTTP claim/lease
+tests, the frozen tokenizer checks, the steering-spec shape check, and the
+no-LLM hub-vs-solo harness. Those failures are the v0.2 contract, not a
+broken checkout.
+
+```bash
+sha256sum -c acceptance/v0.2/MANIFEST.sha256
+pytest tests/ -q                         # 20 v0.1 baseline tests
+pytest --collect-only acceptance/v0.2/   # must collect with no import errors
+pytest acceptance/v0.2/                  # separate command until v0.2 is built
+```
+
+`acceptance/v0.2/token_budget.py` is the only tokenizer the budget assertions
+use (whitespace and punctuation split, no tiktoken). `steering_api.json` is
+the frozen HTTP contract for the steering console. `harness.py` writes
+`report.json` for the 4-agent Hub arm and the 1-agent restarting Solo arm.
+
 ### Transports
 
 ```bash
