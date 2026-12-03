@@ -23,6 +23,7 @@ jobs:
           sha256sum -c acceptance/v0.2/MANIFEST.sha256
           sha256sum -c acceptance/v0.3/MANIFEST.sha256
           sha256sum -c acceptance/v0.4/MANIFEST.sha256
+          sha256sum -c acceptance/v0.5/MANIFEST.sha256
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
@@ -30,6 +31,8 @@ jobs:
       - run: ruff check
       - run: pytest tests/ -q
       - run: pytest checks/test_v04.py -q
+      - run: pytest checks/test_v05.py -q
       - run: pytest acceptance/v0.2/ -q
       - run: pytest acceptance/v0.3/ -q
       - run: pytest acceptance/v0.4/ -q
+      - run: pytest acceptance/v0.5/ -q

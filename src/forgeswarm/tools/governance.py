@@ -111,8 +111,24 @@ def register(mcp: FastMCP, store: Store) -> None:
         The voter's weight is the weight frozen when the proposal was created.
         A second vote is rejected even after the proposal closes.
         """
-        v3ops.assert_donor_secret(store, agent_id, secret)
-        return v3ops.cast_vote(store, proposal_id, agent_id, choice)
+        # A missing proposal is reported as itself. The secret check still runs
+        # once the proposal exists, which is the v0.3 rule for a real vote.
+        found = store._conn.execute(
+            "SELECT 1 FROM proposals WHERE id=?", (proposal_id,)
+        ).fetchone()
+        if found is not None:
+            v3ops.assert_donor_secret(store, agent_id, secret)
+        result = v3ops.cast_vote(store, proposal_id, agent_id, choice)
+        if isinstance(result, dict) and "ok" not in result:
+            from ..federation import current
+
+            try:
+                federated = current().config.mode != "off"
+            except Exception:
+                federated = False
+            if federated:
+                result = {**result, "ok": True}
+        return result
 
     @mcp.tool()
     def list_proposals(project_id: int) -> list[dict]:

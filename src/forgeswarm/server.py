@@ -8,12 +8,14 @@ from __future__ import annotations
 
 import argparse
 import os
+import sys
 from pathlib import Path
 from typing import Optional
 
 from mcp.server.fastmcp import FastMCP
 
 from . import prompts, resources, steering
+from .federation import ConfigError, FedConfig, Federation, bind, load_config
 from .store import Store
 from .tools import (
     checks,
@@ -50,10 +52,22 @@ Typical flow:
 
 
 def create_server(
-    db_path: Optional[Path] = None, host: str = "127.0.0.1", port: int = 8765
+    db_path: Optional[Path] = None,
+    host: str = "127.0.0.1",
+    port: int = 8765,
+    federation: Optional[FedConfig] = None,
 ) -> FastMCP:
+    config = federation if federation is not None else load_config("http")
     store = Store(db_path)
-    mcp = FastMCP("ForgeSwarm", instructions=INSTRUCTIONS, host=host, port=port)
+    runtime = Federation(store, config)
+    bind(runtime)
+    security = config.mcp_security()
+    mcp_kwargs = {}
+    if security is not None:
+        mcp_kwargs["transport_security"] = security
+    mcp = FastMCP(
+        "ForgeSwarm", instructions=INSTRUCTIONS, host=host, port=port, **mcp_kwargs
+    )
     planning.register(mcp, store)
     governance.register(mcp, store)
     tasks.register(mcp, store)
@@ -67,6 +81,11 @@ def create_server(
     prompts.register(mcp, store)
     routing.register(mcp, store)
     steering.register(mcp, store)
+    if config.mode != "off":
+        from .tools.federation import register as register_federation
+
+        register_federation(mcp, runtime)
+    runtime.install_gate(mcp)
     return mcp
 
 
@@ -104,10 +123,17 @@ def main() -> None:
     file_arg = str(args.steer_token_file) if args.steer_token_file else None
     steering.configure_token(steering.resolve_token(file_arg))
     os.environ.pop("FORGESWARM_STEER_TOKEN", None)
+    try:
+        config = load_config(args.transport)
+    except ConfigError as exc:
+        sys.stderr.write(exc.line + "\n")
+        raise SystemExit(2) from None
 
-    mcp = create_server(db_path=args.db, host=args.host, port=args.port)
+    mcp = create_server(db_path=args.db, host=args.host, port=args.port, federation=config)
     if args.transport == "http":
-        mcp.run(transport="streamable-http")
+        from .fedhttp import serve_http
+
+        serve_http(mcp)
     else:
         mcp.run(transport="stdio")
 
