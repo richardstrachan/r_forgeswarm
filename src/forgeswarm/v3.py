@@ -226,13 +226,14 @@ def sha_is_valid(sha: str) -> bool:
 
 
 def blob_path(db_path: Path, sha: str) -> Path:
+    """Lexical blob path. Does not resolve symlinks.
+
+    ``sha`` is 64 hex characters, so the path cannot escape ``blobs/``.
+    Callers must reject a symlinked ``blobs`` directory or shard before opening.
+    """
     if not sha_is_valid(sha):
         raise ValueError("sha")
-    root = (Path(db_path).parent / "blobs").resolve()
-    path = (root / sha[:2] / sha).resolve()
-    if path.parent.parent != root:
-        raise ValueError("sha")
-    return path
+    return Path(db_path).parent / "blobs" / sha[:2] / sha
 
 
 def text_diff(left_name: str, left: str, right_name: str, right: str) -> str:

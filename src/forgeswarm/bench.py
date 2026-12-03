@@ -39,6 +39,10 @@ def main(argv: list[str] | None = None) -> int:
         args.out.write_text(text, encoding="utf-8")
     else:
         print(text, end="")
+    if not report.get("ledger_ok") or report.get("gate_bypasses", 0):
+        return 1
+    if report.get("total_units") != report.get("expected_units"):
+        return 1
     return 0
 
 
@@ -222,6 +226,12 @@ async def _drive(mcp_url: str, db_path: Path, agents: int) -> dict:
                 )
 
     promotions = await asyncio.gather(*[promote(index) for index in range(agents)])
+    bypasses = 0
+    for row in workers:
+        if row["claimed_by"] != row["agent"]:
+            bypasses += 1
+        if not row["self_rejected"]:
+            bypasses += 1
     async with streamable_http_client(mcp_url) as (read, write, _sid):
         async with ClientSession(read, write) as session:
             await session.initialize()
@@ -235,6 +245,7 @@ async def _drive(mcp_url: str, db_path: Path, agents: int) -> dict:
         "reviews_approved": sum(1 for row in reviews if row.get("verdict") == "approve"),
         "self_reviews_rejected": sum(1 for row in workers if row["self_rejected"]),
         "promoted_refs": len({row["ref"] for row in promotions}),
+        "gate_bypasses": bypasses,
         "ledger_ok": bool(verified.get("ok")),
         "ledger_entries": len(ledger["entries"]),
         "total_units": ledger["total_units"],

@@ -359,8 +359,17 @@ def _render_dashboard(store: Store, nonce: str) -> str:
 def register(mcp: FastMCP, store: Store) -> None:
     """Attach the console, steering writes, artifacts, and the ledger."""
 
+    def _foreign_origin(request: Request) -> Optional[JSONResponse]:
+        """Block a cross-origin read that would commit proposal expiry."""
+        if not _origin_allowed(request):
+            return _error(403, CSRF_ORIGIN)
+        return None
+
     @mcp.custom_route("/", methods=["GET"], name="dashboard")
-    async def dashboard(_request: Request) -> HTMLResponse:
+    async def dashboard(request: Request) -> HTMLResponse | JSONResponse:
+        denied = _foreign_origin(request)
+        if denied is not None:
+            return denied
         nonce = secrets.token_urlsafe(18)
         return HTMLResponse(
             _render_dashboard(store, nonce),
@@ -368,7 +377,10 @@ def register(mcp: FastMCP, store: Store) -> None:
         )
 
     @mcp.custom_route("/api/state", methods=["GET"], name="api-state")
-    async def api_state(_request: Request) -> JSONResponse:
+    async def api_state(request: Request) -> JSONResponse:
+        denied = _foreign_origin(request)
+        if denied is not None:
+            return denied
         try:
             state = v3ops.console_state(store)
         except StoreError as exc:
@@ -457,6 +469,9 @@ def register(mcp: FastMCP, store: Store) -> None:
 
     @mcp.custom_route("/steer/proposals", methods=["GET"], name="steer-proposals-list")
     async def list_proposals(request: Request) -> JSONResponse:
+        foreign = _foreign_origin(request)
+        if foreign is not None:
+            return foreign
         denied = guard(request, changing=False)
         if denied is not None:
             return denied
@@ -471,6 +486,9 @@ def register(mcp: FastMCP, store: Store) -> None:
 
     @mcp.custom_route("/steer/proposals/{proposal_id:int}", methods=["GET"], name="steer-proposal")
     async def one_proposal(request: Request) -> JSONResponse:
+        foreign = _foreign_origin(request)
+        if foreign is not None:
+            return foreign
         denied = guard(request, changing=False)
         if denied is not None:
             return denied

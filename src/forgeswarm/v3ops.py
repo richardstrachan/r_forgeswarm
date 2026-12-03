@@ -6,7 +6,9 @@ import hashlib
 import json
 import os
 import secrets
+import sqlite3
 from datetime import datetime, timedelta
+from pathlib import Path
 from typing import Any, Optional
 
 from .clock import domain_clock
@@ -323,34 +325,86 @@ def _token_count(payload: bytes) -> int:
     return count_tokens(text)
 
 
-def _write_new_blob(db_path, sha: str, payload: bytes) -> None:
-    path = blob_path(db_path, sha)
-    if path.exists():
-        return
-    path.parent.mkdir(parents=True, exist_ok=True)
-    # The blob file is mode 0444, as required. Keep the directories private so
-    # other users cannot walk to those bytes. chmod does not follow umask.
-    os.chmod(path.parent.parent, 0o700)
-    os.chmod(path.parent, 0o700)
-    # Windows text mode rewrites LF as CRLF. O_BINARY is absent on POSIX.
-    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0)
+def _refuse_symlink(path: Path) -> None:
+    # is_symlink uses lstat and does not follow the link.
+    if path.is_symlink():
+        _fail(ARTIFACT_SHA_MISMATCH, "refusing to follow a symlink")
+
+
+def _ensure_private_dir(path: Path) -> None:
+    """Create a real directory. A symlink at this path is not followed."""
+    _refuse_symlink(path)
+    if not path.exists():
+        path.mkdir(mode=0o700)
+    _refuse_symlink(path)
+    if not path.is_dir():
+        _fail(ARTIFACT_SHA_MISMATCH, "blob path is not a directory")
     try:
-        fd = os.open(str(path), flags, 0o444)
-    except FileExistsError:
-        return
+        os.chmod(path, 0o700)
+    except OSError:
+        pass
+
+
+def _file_matches_sha(path: Path, sha: str) -> bool:
+    _refuse_symlink(path)
+    if not path.is_file():
+        return False
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        while True:
+            chunk = handle.read(1024 * 1024)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest() == sha
+
+
+def _atomic_write_blob(shard: Path, final: Path, payload: bytes) -> None:
+    """Write payload via a temp file, fsync, then replace. Never in place."""
+    tmp = shard / f".{final.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
+    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0)
+    fd = os.open(str(tmp), flags, 0o644)
     try:
         view = memoryview(payload)
         while view:
             written = os.write(fd, view)
             if written <= 0:
-                break
+                raise OSError("short write")
             view = view[written:]
+        os.fsync(fd)
     except Exception:
         os.close(fd)
-        path.unlink(missing_ok=True)
+        tmp.unlink(missing_ok=True)
         raise
     os.close(fd)
-    os.chmod(path, 0o444)
+    os.chmod(tmp, 0o444)
+    if final.exists() and not final.is_symlink():
+        try:
+            os.chmod(final, 0o644)
+        except OSError:
+            pass
+    os.replace(tmp, final)
+    os.chmod(final, 0o444)
+
+
+def _place_blob(db_path, sha: str, payload: bytes) -> None:
+    """Store ``payload`` at its content address without following symlinks.
+
+    An existing file is reused only when its bytes hash to ``sha``. A mismatch
+    is replaced atomically. A matching file is left untouched.
+    """
+    final = blob_path(db_path, sha)
+    root = final.parent.parent
+    shard = final.parent
+    _ensure_private_dir(root)
+    _ensure_private_dir(shard)
+    _refuse_symlink(final)
+    if final.exists():
+        if _file_matches_sha(final, sha):
+            return
+        if not final.is_file():
+            _fail(ARTIFACT_SHA_MISMATCH, "blob path is not a file")
+    _atomic_write_blob(shard, final, payload)
 
 
 def _check_name(name: str) -> None:
@@ -372,6 +426,12 @@ def artifact_put(store, project_id: int, name: str, payload: bytes, agent_id: st
         donor = store._conn.execute(
             "SELECT * FROM donors WHERE agent_id=?", (agent_id,)
         ).fetchone()
+        if donor is not None and donor["token_cap"] is not None:
+            try:
+                text = payload.decode("utf-8")
+            except UnicodeDecodeError:
+                _fail(ARTIFACT_BINARY, "a token cap requires utf-8 artifact text")
+            tokens = count_tokens(text)
         if donor is not None:
             if (
                 donor["byte_cap"] is not None
@@ -405,9 +465,7 @@ def artifact_put(store, project_id: int, name: str, payload: bytes, agent_id: st
                 "INSERT INTO blobs (sha256, size, created_at) VALUES (?, ?, ?)",
                 (digest, len(payload), created),
             )
-            _write_new_blob(store.db_path, digest, payload)
-        elif not blob_path(store.db_path, digest).is_file():
-            _write_new_blob(store.db_path, digest, payload)
+        _place_blob(store.db_path, digest, payload)
         cur = store._conn.execute(
             "INSERT INTO artifacts (project_id, name, sha256, size, author, created_at)"
             " VALUES (?, ?, ?, ?, ?, ?)",
@@ -460,7 +518,7 @@ def store_blob(store, sha: str, payload: bytes) -> dict:
                 "INSERT INTO blobs (sha256, size, created_at) VALUES (?, ?, ?)",
                 (sha, len(payload), _now()),
             )
-            _write_new_blob(store.db_path, sha, payload)
+        _place_blob(store.db_path, sha, payload)
     return {"sha256": sha, "deduped": deduped, "size": len(payload)}
 
 
@@ -471,9 +529,17 @@ def read_blob(store, sha: str) -> bytes:
         "SELECT 1 FROM blobs WHERE sha256=?", (sha,)
     ).fetchone()
     path = blob_path(store.db_path, sha)
-    if row is None or not path.is_file():
+    if row is None:
         _fail(ARTIFACT_NOT_FOUND, "unknown blob")
-    return path.read_bytes()
+    _refuse_symlink(path.parent.parent)
+    _refuse_symlink(path.parent)
+    _refuse_symlink(path)
+    if not path.is_file():
+        _fail(ARTIFACT_NOT_FOUND, "unknown blob")
+    payload = path.read_bytes()
+    if hashlib.sha256(payload).hexdigest() != sha:
+        _fail(ARTIFACT_SHA_MISMATCH, "stored blob bytes do not match sha256")
+    return payload
 
 
 def artifact_get(store, sha256: str) -> dict:
@@ -684,6 +750,10 @@ def create_proposal(store, project_id: int, agent_id: str, kind: str, payload: d
         ).fetchone()
         if project_row is None or project_row["roster_id"] is None:
             _plain(f"No project with id {project_id}.")
+        # Donors registered after this project. acceptance/v0.3/test_c_steering.py
+        # requires a later project's electorate to exclude donors from earlier
+        # projects (electorate_weight == 2, not every row in donors). Donors
+        # created after this insert are absent and therefore NOT_ELIGIBLE.
         donors = store._conn.execute(
             "SELECT agent_id, tier FROM donors WHERE roster_id > ? ORDER BY agent_id",
             (project_row["roster_id"],),
@@ -725,14 +795,16 @@ def create_proposal(store, project_id: int, agent_id: str, kind: str, payload: d
 def cast_vote(store, proposal_id: int, agent_id: str, choice: str) -> dict:
     if choice not in ("yes", "no"):
         _plain("choice must be 'yes' or 'no'")
+    # Expiry is committed even when the vote itself is rejected. Raising inside
+    # the transaction would roll the closure (and a passed set_tier) back.
+    rejection: tuple[Optional[str], str] | None = None
+    result: dict | None = None
     with store._immediate():
         _expire_open(store, proposal_id=proposal_id)
         existing = store._conn.execute(
             "SELECT 1 FROM votes WHERE proposal_id=? AND agent_id=?",
             (proposal_id, agent_id),
         ).fetchone()
-        if existing is not None:
-            _fail(ALREADY_VOTED, "this donor already voted")
         member = store._conn.execute(
             "SELECT weight FROM proposal_electorate WHERE proposal_id=? AND agent_id=?",
             (proposal_id, agent_id),
@@ -740,74 +812,92 @@ def cast_vote(store, proposal_id: int, agent_id: str, choice: str) -> dict:
         proposal = store._conn.execute(
             "SELECT * FROM proposals WHERE id=?", (proposal_id,)
         ).fetchone()
-        if proposal is None:
-            _plain(f"No proposal with id {proposal_id}.")
-        if member is None:
-            _fail(NOT_ELIGIBLE, "donor is not in the frozen electorate")
-        if proposal["status"] != "open":
-            _fail(PROPOSAL_CLOSED, f"proposal is {proposal['status']}")
-        weight = int(member["weight"])
-        yes = int(proposal["yes_weight"])
-        no = int(proposal["no_weight"])
-        if choice == "yes":
-            yes += weight
+        if existing is not None:
+            rejection = (ALREADY_VOTED, "this donor already voted")
+        elif proposal is None:
+            rejection = (None, f"No proposal with id {proposal_id}.")
+        elif member is None:
+            rejection = (NOT_ELIGIBLE, "donor is not in the frozen electorate")
+        elif proposal["status"] != "open":
+            rejection = (PROPOSAL_CLOSED, f"proposal is {proposal['status']}")
         else:
-            no += weight
-        electorate = int(proposal["electorate_weight"])
-        status = "open"
-        if yes * 2 > electorate:
-            status = "passed"
-        elif no * 2 >= electorate:
-            status = "rejected"
-        store._conn.execute(
-            "INSERT INTO votes (proposal_id, agent_id, choice, weight, created_at)"
-            " VALUES (?, ?, ?, ?, ?)",
-            (proposal_id, agent_id, choice, weight, _now()),
-        )
-        updated = store._conn.execute(
-            "UPDATE proposals SET yes_weight=?, no_weight=?, status=?"
-            " WHERE id=? AND status='open'",
-            (yes, no, status, proposal_id),
-        )
-        if updated.rowcount != 1:
-            _fail(PROPOSAL_CLOSED, "proposal is closed")
-        append_ledger(
-            store,
-            int(proposal["project_id"]),
-            "vote",
-            LEDGER_UNITS["vote"],
-            agent_id,
-            str(proposal_id),
-        )
-        append_audit(
-            store,
-            "vote_cast",
-            agent_id,
-            {
-                "proposal_id": int(proposal_id),
-                "agent_id": agent_id,
-                "choice": choice,
-                "weight": weight,
-            },
-        )
-        if status == "passed":
-            _apply_pass(store, proposal)
-            append_ledger(
-                store,
-                int(proposal["project_id"]),
-                "passed_proposal",
-                LEDGER_UNITS["passed_proposal"],
-                proposal["agent_id"],
-                str(proposal_id),
-            )
-        return {
-            "proposal_id": int(proposal_id),
-            "status": status,
-            "weight": weight,
-            "yes_weight": yes,
-            "no_weight": no,
-            "choice": choice,
-        }
+            weight = int(member["weight"])
+            yes = int(proposal["yes_weight"])
+            no = int(proposal["no_weight"])
+            if choice == "yes":
+                yes += weight
+            else:
+                no += weight
+            electorate = int(proposal["electorate_weight"])
+            status = "open"
+            if yes * 2 > electorate:
+                status = "passed"
+            elif no * 2 >= electorate:
+                status = "rejected"
+            # Keep a committed expiry if the vote insert loses a race.
+            store._conn.execute("SAVEPOINT vote_attempt")
+            try:
+                store._conn.execute(
+                    "INSERT INTO votes (proposal_id, agent_id, choice, weight, created_at)"
+                    " VALUES (?, ?, ?, ?, ?)",
+                    (proposal_id, agent_id, choice, weight, _now()),
+                )
+                updated = store._conn.execute(
+                    "UPDATE proposals SET yes_weight=?, no_weight=?, status=?"
+                    " WHERE id=? AND status='open'",
+                    (yes, no, status, proposal_id),
+                )
+                if updated.rowcount != 1:
+                    store._conn.execute("ROLLBACK TO vote_attempt")
+                    rejection = (PROPOSAL_CLOSED, "proposal is closed")
+                else:
+                    append_ledger(
+                        store,
+                        int(proposal["project_id"]),
+                        "vote",
+                        LEDGER_UNITS["vote"],
+                        agent_id,
+                        str(proposal_id),
+                    )
+                    append_audit(
+                        store,
+                        "vote_cast",
+                        agent_id,
+                        {
+                            "proposal_id": int(proposal_id),
+                            "agent_id": agent_id,
+                            "choice": choice,
+                            "weight": weight,
+                        },
+                    )
+                    if status == "passed":
+                        _apply_pass(store, proposal)
+                        append_ledger(
+                            store,
+                            int(proposal["project_id"]),
+                            "passed_proposal",
+                            LEDGER_UNITS["passed_proposal"],
+                            proposal["agent_id"],
+                            str(proposal_id),
+                        )
+                    store._conn.execute("RELEASE vote_attempt")
+                    result = {
+                        "proposal_id": int(proposal_id),
+                        "status": status,
+                        "weight": weight,
+                        "yes_weight": yes,
+                        "no_weight": no,
+                        "choice": choice,
+                    }
+            except sqlite3.IntegrityError:
+                store._conn.execute("ROLLBACK TO vote_attempt")
+                rejection = (ALREADY_VOTED, "this donor already voted")
+    if rejection is not None:
+        code, detail = rejection
+        if code is None:
+            _plain(detail)
+        _fail(code, detail)
+    return result
 
 
 def list_proposals(store, project_id: int) -> list[dict]:
@@ -833,8 +923,12 @@ def get_proposal(store, proposal_id: int) -> dict:
 
 
 def veto_proposal(store, proposal_id: int) -> dict:
+    """Veto a row that is still open, including one past expires_at.
+
+    Expiring first would mark a winning tally passed and then roll that write
+    back when the veto raises PROPOSAL_CLOSED. The steward's veto has to stick.
+    """
     with store._immediate():
-        _expire_open(store, proposal_id=proposal_id)
         row = store._conn.execute(
             "SELECT * FROM proposals WHERE id=?", (proposal_id,)
         ).fetchone()

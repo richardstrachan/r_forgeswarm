@@ -13,6 +13,7 @@ import asyncio
 import os
 import shlex
 import shutil
+import signal
 import subprocess
 import time
 from pathlib import Path
@@ -58,28 +59,72 @@ def _truncate(text: str) -> str:
     return text[:MAX_OUTPUT_CHARS] + f"\n... [truncated, {len(text)} chars total]"
 
 
-def _execute(argv: list[str], workdir: Path, timeout_seconds: int) -> tuple[int, str, str, float]:
-    """Run a verification command off the ASGI thread."""
-    start = time.monotonic()
-    try:
-        proc = subprocess.run(
-            argv,
-            cwd=str(workdir),
+def _decode_output(value: str | bytes | None) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, bytes):
+        return value.decode(errors="replace")
+    return value
+
+
+def _kill_process_tree(proc: subprocess.Popen) -> None:
+    """Kill the child and grandchildren started in its session or job."""
+    if os.name == "posix":
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    else:
+        subprocess.run(
+            ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
             capture_output=True,
-            text=True,
-            timeout=timeout_seconds,
-            shell=False,
-            env=scrubbed_child_env(),
+            check=False,
         )
-        exit_code, stdout, stderr = proc.returncode, proc.stdout, proc.stderr
+        try:
+            proc.kill()
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=5)
+
+
+def _execute(argv: list[str], workdir: Path, timeout_seconds: int) -> tuple[int, str, str, float]:
+    """Run a verification command off the ASGI thread.
+
+    On POSIX the child is a new session so a timeout can SIGKILL the whole
+    group, including grandchildren. Windows uses a new process group and
+    ``taskkill /T``.
+    """
+    start = time.monotonic()
+    popen_kwargs: dict = {
+        "cwd": str(workdir),
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "shell": False,
+        "env": scrubbed_child_env(),
+    }
+    if os.name == "posix":
+        popen_kwargs["start_new_session"] = True
+    else:
+        popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+    proc = subprocess.Popen(argv, **popen_kwargs)
+    try:
+        stdout_raw, stderr_raw = proc.communicate(timeout=timeout_seconds)
+        exit_code = proc.returncode if proc.returncode is not None else -1
+        stdout = _decode_output(stdout_raw)
+        stderr = _decode_output(stderr_raw)
     except subprocess.TimeoutExpired as exc:
+        _kill_process_tree(proc)
         exit_code = -1
-        stdout = (
-            exc.stdout.decode(errors="replace")
-            if isinstance(exc.stdout, bytes)
-            else (exc.stdout or "")
-        )
+        stdout = _decode_output(exc.stdout)
         stderr = f"Timed out after {timeout_seconds}s."
+        if proc.stdout is not None:
+            proc.stdout.close()
+        if proc.stderr is not None:
+            proc.stderr.close()
     duration = round(time.monotonic() - start, 2)
     return exit_code, stdout, stderr, duration
 
