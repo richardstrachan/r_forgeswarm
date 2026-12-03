@@ -743,7 +743,7 @@ async def _b12(tmp_path: Path) -> None:
             quiet = await call(session, "get_ledger", project_id=off["id"])
             assert [row["kind"] for row in quiet["entries"]] == ["task"]
             assert quiet["total_units"] == 10
-            enabled = await call_routing_toggle(server, on["id"], True)
+            enabled = call_routing_toggle(server, on["id"], True)
             assert enabled["ok"] is True
             created = await plan_tasks(
                 session, on["id"], [{"title": "loud", "role": "implementer"}]
