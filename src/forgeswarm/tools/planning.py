@@ -70,7 +70,9 @@ def register(mcp: FastMCP, store: Store) -> None:
         )
 
     @mcp.tool()
-    def submit_plan(project_id: int, tasks: list[PlannedTask]) -> dict:
+    def submit_plan(
+        project_id: int, tasks: list[PlannedTask], agent_id: str = ""
+    ) -> dict:
         """Decompose a project goal into a dependency-ordered task graph in one call.
 
         `depends_on` entries are zero-based indexes into the `tasks` list itself
@@ -98,6 +100,7 @@ def register(mcp: FastMCP, store: Store) -> None:
                     depends_on=deps,
                     min_tier=t.min_tier,
                     required_caps=t.required_caps,
+                    planned_by=agent_id or "",
                 )
             )
         return {

@@ -14,16 +14,22 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          # v0.4 test_f01 diffs tests/ and acceptance/v0.2|v0.3 against c83e115.
+          fetch-depth: 0
       - name: Verify acceptance manifests
         shell: bash
         run: |
           sha256sum -c acceptance/v0.2/MANIFEST.sha256
           sha256sum -c acceptance/v0.3/MANIFEST.sha256
+          sha256sum -c acceptance/v0.4/MANIFEST.sha256
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
       - run: pip install -e ".[dev]"
       - run: ruff check
       - run: pytest tests/ -q
+      - run: pytest checks/test_v04.py -q
       - run: pytest acceptance/v0.2/ -q
       - run: pytest acceptance/v0.3/ -q
+      - run: pytest acceptance/v0.4/ -q

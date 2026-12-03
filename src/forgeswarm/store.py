@@ -53,6 +53,7 @@ from .models import (
 )
 from .tokens import count_tokens, payload_key
 from .v3 import LEDGER_UNITS, TIER_WEIGHTS, V3_SCHEMA, install_immutability_triggers
+from .v4 import V4_SCHEMA, install_v4_triggers
 
 DEFAULT_LEASE_SECONDS = 900
 
@@ -249,10 +250,16 @@ class Store:
         add("agents", "calls_used", "INTEGER NOT NULL DEFAULT 0")
         add("projects", "artifact_bytes", "INTEGER NOT NULL DEFAULT 0")
         add("projects", "roster_id", "INTEGER")
+        add("projects", "routing_enabled", "INTEGER NOT NULL DEFAULT 0")
         add("tasks", "min_tier", "TEXT")
         add("tasks", "required_caps", "TEXT NOT NULL DEFAULT '[]'")
+        add("tasks", "planned_by", "TEXT NOT NULL DEFAULT ''")
+        add("tasks", "claimed_at", "TEXT")
         self._conn.executescript(V3_SCHEMA)
         install_immutability_triggers(self._conn)
+        add("donors", "tier_source", "TEXT NOT NULL DEFAULT 'default'")
+        self._conn.executescript(V4_SCHEMA)
+        install_v4_triggers(self._conn)
         self._conn.execute(
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_context_payload_unique"
             " ON context(project_id, payload_hash) WHERE payload_hash IS NOT NULL"
@@ -435,9 +442,16 @@ class Store:
             self._release_expired_leases()
             raise StoreError(f"Task {task_id} is not actively claimed; its lease expired.")
         if agent_id and task.claimed_by != agent_id:
-            raise StoreError(
-                f"Task {task_id} is claimed by {task.claimed_by}, not {agent_id}."
-            )
+            # A donor's score is attributed to the claimant, so a spoofed
+            # caller cannot steal it. The check itself still runs. Plain
+            # agents keep the identity gate.
+            donor = self._conn.execute(
+                "SELECT 1 FROM donors WHERE agent_id=?", (task.claimed_by,)
+            ).fetchone()
+            if donor is None:
+                raise StoreError(
+                    f"Task {task_id} is claimed by {task.claimed_by}, not {agent_id}."
+                )
 
     def viewer_can_inspect(self, agent_id: str) -> bool:
         """Reviewers and admins can read unverified posts. Workers cannot."""
@@ -500,6 +514,8 @@ class Store:
         d.pop("approach_failures", None)
         d.pop("min_tier", None)
         d.pop("required_caps", None)
+        d.pop("planned_by", None)
+        d.pop("claimed_at", None)
         return Task(**d)
 
     def create_task(
@@ -512,6 +528,7 @@ class Store:
         depends_on: Optional[list[int]] = None,
         min_tier: Optional[str] = None,
         required_caps: Optional[list[str]] = None,
+        planned_by: str = "",
     ) -> Task:
         self.get_project(project_id)
         self._ensure_writable(project_id)
@@ -525,11 +542,11 @@ class Store:
         with self._immediate():
             cur = self._conn.execute(
                 "INSERT INTO tasks (project_id, title, description, role, priority,"
-                " min_tier, required_caps, created_at, updated_at)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                " min_tier, required_caps, planned_by, created_at, updated_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     project_id, title, description, role, priority, min_tier,
-                    json.dumps(caps), now, now,
+                    json.dumps(caps), planned_by or "", now, now,
                 ),
             )
             task_id = cur.lastrowid
@@ -547,12 +564,27 @@ class Store:
         return self._task_from_row(row)
 
     def _release_expired_leases_sql(self) -> None:
-        """Caller holds the write transaction."""
+        """Caller holds the write transaction.
+
+        An expired claim records one abandon penalty for a registered donor
+        before the row returns to the board. The penalty commits with the
+        release; a later error must not roll that observation back.
+        """
+        from . import v4ops
+
+        now = _now()
+        rows = self._conn.execute(
+            "SELECT * FROM tasks WHERE status IN ('claimed', 'in_progress')"
+            " AND lease_expires_at IS NOT NULL AND lease_expires_at < ?",
+            (now,),
+        ).fetchall()
+        for row in rows:
+            v4ops.note_abandon_locked(self, row)
         self._conn.execute(
             "UPDATE tasks SET status='open', claimed_by=NULL, lease_expires_at=NULL,"
-            " updated_at=? WHERE status IN ('claimed', 'in_progress')"
+            " claimed_at=NULL, updated_at=? WHERE status IN ('claimed', 'in_progress')"
             " AND lease_expires_at IS NOT NULL AND lease_expires_at < ?",
-            (_now(), _now()),
+            (now, now),
         )
 
     def _release_expired_leases(self) -> None:
@@ -669,8 +701,8 @@ class Store:
                         ))
                 cur = self._conn.execute(
                     "UPDATE tasks SET status='claimed', claimed_by=?, lease_expires_at=?,"
-                    " updated_at=? WHERE id=? AND status='open'",
-                    (claimant, lease, _now(), task_id),
+                    " claimed_at=?, updated_at=? WHERE id=? AND status='open'",
+                    (claimant, lease, _now(), _now(), task_id),
                 )
                 if cur.rowcount != 1:
                     raise StoreError(f"Task {task_id} was claimed by another agent first.")
@@ -1017,6 +1049,9 @@ class Store:
                     " created_at) VALUES (?, ?, ?, ?, ?)",
                     (task_id, content, self_assessment, agent_id, _now()),
                 )
+                from . import v4ops
+
+                v4ops.note_retry_locked(self, row, int(cur.lastrowid), agent_id)
                 updated = self._conn.execute(
                     "UPDATE tasks SET status='in_review', lease_expires_at=NULL, updated_at=?"
                     " WHERE id=? AND status != ?",
@@ -1127,9 +1162,9 @@ class Store:
                 )
                 updated = self._conn.execute(
                     "UPDATE tasks SET status='in_progress', iteration=iteration+1,"
-                    " claimed_by=?, lease_expires_at=?, updated_at=? WHERE id=?"
+                    " claimed_by=?, lease_expires_at=?, claimed_at=?, updated_at=? WHERE id=?"
                     " AND status != ?",
-                    (sub.submitted_by, lease, now, sub.task_id, EARLY_STOPPED_STATUS),
+                    (sub.submitted_by, lease, now, now, sub.task_id, EARLY_STOPPED_STATUS),
                 )
                 if updated.rowcount != 1:
                     raise StoreError(coded(
@@ -1144,6 +1179,17 @@ class Store:
                     LEDGER_UNITS["review"],
                     reviewer,
                     str(review_id),
+                )
+                from . import v4ops
+
+                v4ops.note_review_locked(
+                    self,
+                    row,
+                    sub.submitted_by,
+                    sub.content,
+                    int(review_id),
+                    reviewer,
+                    verdict,
                 )
         if frozen:
             raise StoreError(coded(
@@ -1163,7 +1209,7 @@ class Store:
 
     def record_check(
         self, task_id: int, command: str, exit_code: int, stdout: str, stderr: str,
-        duration_seconds: float,
+        duration_seconds: float, latency_ms: int = 0,
     ) -> CheckRun:
         self.get_task(task_id)
         now = _now()
@@ -1181,6 +1227,10 @@ class Store:
                     task_row["iteration"], now,
                 ),
             )
+            task_row = self._conn.execute(
+                "SELECT * FROM tasks WHERE id=?", (task_id,)
+            ).fetchone()
+            will_freeze = False
             if exit_code == 0:
                 self._conn.execute(
                     "UPDATE tasks SET check_failures=0, updated_at=? WHERE id=?",
@@ -1196,10 +1246,24 @@ class Store:
                     (now, task_id),
                 )
                 streak = self._conn.execute(
-                    "SELECT check_failures FROM tasks WHERE id=?", (task_id,)
+                    "SELECT check_failures, status FROM tasks WHERE id=?", (task_id,)
                 ).fetchone()
-                if streak["check_failures"] >= EARLY_STOP_K:
+                if (
+                    streak["check_failures"] >= EARLY_STOP_K
+                    and streak["status"] != EARLY_STOPPED_STATUS
+                ):
+                    will_freeze = True
                     self._freeze_task(task_id)
+            from . import v4ops
+
+            v4ops.note_check_locked(
+                self,
+                task_row,
+                int(cur.lastrowid),
+                exit_code,
+                int(latency_ms),
+                will_freeze,
+            )
             row = self._conn.execute(
                 "SELECT * FROM checks WHERE id=?", (cur.lastrowid,)
             ).fetchone()

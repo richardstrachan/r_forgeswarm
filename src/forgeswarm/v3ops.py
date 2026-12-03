@@ -302,19 +302,19 @@ def _same(left: str, right: str) -> bool:
     return hmac.compare_digest(left, right)
 
 
-def set_donor_tier(store, agent_id: str, tier: str) -> dict:
+def set_donor_tier(store, agent_id: str, tier: str, pin_ttl_seconds: int = 86400) -> dict:
     if tier not in TIER_WEIGHTS:
         _plain("tier must be tier0, tier1, or tier2")
+    if isinstance(pin_ttl_seconds, bool) or not isinstance(pin_ttl_seconds, int):
+        _plain("pin_ttl_seconds must be an int")
+    if pin_ttl_seconds < 0:
+        _plain("pin_ttl_seconds must be >= 0")
+    from . import v4ops
+
     with store._immediate():
-        row = store._conn.execute(
-            "SELECT agent_id FROM donors WHERE agent_id=?", (agent_id,)
-        ).fetchone()
-        if row is None:
-            _fail(AGENT_UNKNOWN, f"no donor {agent_id}")
-        store._conn.execute(
-            "UPDATE donors SET tier=? WHERE agent_id=?", (tier, agent_id)
+        return v4ops.pin_tier_locked(
+            store, agent_id, tier, "steward", None, pin_ttl_seconds
         )
-    return {"agent_id": agent_id, "tier": tier, "weight": tier_weight(tier)}
 
 
 def _token_count(payload: bytes) -> int:
@@ -668,9 +668,10 @@ def _apply_pass(store, proposal) -> None:
     tier = payload.get("tier")
     if not isinstance(agent_id, str) or tier not in TIER_WEIGHTS:
         return
-    store._conn.execute(
-        "UPDATE donors SET tier=? WHERE agent_id=?", (tier, agent_id)
-    )
+    from . import v4ops
+
+    # A passed set_tier pins the tier. ttl 0 does not expire.
+    v4ops.pin_tier_locked(store, agent_id, tier, "proposal", str(proposal["id"]), 0)
 
 
 def _expire_open(store, project_id: Optional[int] = None, proposal_id: Optional[int] = None) -> None:

@@ -23,6 +23,7 @@ from .tools import (
     planning,
     retro,
     review,
+    routing,
     tasks,
     templates,
 )
@@ -64,6 +65,7 @@ def create_server(
     retro.register(mcp, store)
     resources.register(mcp, store)
     prompts.register(mcp, store)
+    routing.register(mcp, store)
     steering.register(mcp, store)
     return mcp
 

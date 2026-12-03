@@ -32,6 +32,7 @@ from .v3 import (
     ROLE_CONFUSION,
     UNAUTHORIZED,
 )
+from .v4 import PIN_NOT_FOUND, PIN_TTL_SECONDS_DEFAULT
 
 _SIGNAL_TAGS = (NOISE_TAG, HIGH_SIGNAL_TAG)
 _configured_token: str | None = None
@@ -62,6 +63,12 @@ _HTTP_CODES = {
     "BUDGET_EXCEEDED",
     "CHECK_REQUIRED",
     "EARLY_STOP",
+    PIN_NOT_FOUND,
+    "ROLE_INVALID",
+    "PROBE_NOT_FOUND",
+    "CALIBRATION_REQUIRED",
+    "PROBATION_LIMIT",
+    "NO_ELIGIBLE_TASK",
 }
 
 
@@ -146,7 +153,7 @@ def _from_store(exc: StoreError) -> JSONResponse:
     text = str(exc)
     code = text.split(":", 1)[0]
     if code in _HTTP_CODES:
-        status = 404 if code == ARTIFACT_NOT_FOUND else 400
+        status = 404 if code in (ARTIFACT_NOT_FOUND, PIN_NOT_FOUND) else 400
         return JSONResponse(
             {"ok": False, "code": code, "error": text}, status_code=status
         )
@@ -253,6 +260,15 @@ def _render_dashboard(store: Store, nonce: str) -> str:
   <section data-testid="proposal-list"><ul>{proposals}</ul></section>
   <section data-testid="artifact-list"><ul>{artifacts}</ul></section>
   <pre data-testid="ledger-head">{html.escape(heads)}</pre>
+  <section data-testid="routing">
+    <h2>Routing</h2>
+    <pre data-testid="routing-donor"></pre>
+    <pre data-testid="routing-scores"></pre>
+    <pre data-testid="routing-calibration"></pre>
+    <pre data-testid="routing-pin"></pre>
+    <pre data-testid="routing-cooldown"></pre>
+    <pre data-testid="routing-next"></pre>
+  </section>
   <form id="steer-console">
     <label>Token <input id="steer-token" type="password" autocomplete="off"></label>
     <label>Project <input id="steer-project" type="number" min="1" value="1"></label>
@@ -275,6 +291,7 @@ def _render_dashboard(store: Store, nonce: str) -> str:
       <button type="button" data-testid="steer-reopen-slice" data-steer="reopen">Reopen slice</button>
       <button type="button" data-testid="steer-veto" data-steer="veto">Veto proposal</button>
       <button type="button" data-testid="steer-donor-tier" data-steer="tier">Set donor tier</button>
+      <button type="button" data-testid="steer-pin-release" data-steer="pin-release">Release pin</button>
     </p>
   </form>
   <script nonce="{nonce}">
@@ -347,9 +364,42 @@ def _render_dashboard(store: Store, nonce: str) -> str:
         steer("/steer/proposals/" + num("steer-proposal") + "/veto", {{}});
       }} else if (action === "tier") {{
         steer("/steer/donor-tier", {{agent_id: text("steer-donor"), tier: text("steer-tier")}});
+      }} else if (action === "pin-release") {{
+        steer("/steer/donor-pin-release", {{agent_id: text("steer-donor")}});
       }}
     }});
+    async function loadRouting() {{
+      const response = await fetch("/api/routing");
+      if (!response.ok) return;
+      const routing = await response.json();
+      const donors = routing.donors || [];
+      const donorNode = document.querySelector("[data-testid='routing-donor']");
+      if (donorNode) {{
+        donorNode.textContent = donors.map((row) => row.agent_id + " " + row.tier).join("\\n");
+      }}
+      const scores = document.querySelector("[data-testid='routing-scores']");
+      if (scores) {{
+        scores.textContent = donors.map((row) => row.agent_id + " " + row.tier_score).join("\\n");
+      }}
+      const calibration = document.querySelector("[data-testid='routing-calibration']");
+      if (calibration) {{
+        calibration.textContent = donors.map((row) => row.agent_id).join("\\n");
+      }}
+      const pin = document.querySelector("[data-testid='routing-pin']");
+      if (pin) {{
+        pin.textContent = donors.map((row) => row.pin ? row.agent_id : "").join("\\n");
+      }}
+      const cooldown = document.querySelector("[data-testid='routing-cooldown']");
+      if (cooldown) {{
+        cooldown.textContent = donors.map((row) => row.cooldown_until || "").join("\\n");
+      }}
+      const next = document.querySelector("[data-testid='routing-next']");
+      if (next) {{
+        next.textContent = donors.map((row) => String((row.next_dispatch || {{}}).task_id || "")).join("\\n");
+      }}
+    }}
     loadState();
+    loadRouting();
   </script>
 </body>
 </html>
@@ -386,6 +436,19 @@ def register(mcp: FastMCP, store: Store) -> None:
         except StoreError as exc:
             return _from_store(exc)
         return _ok(state)
+
+    @mcp.custom_route("/api/routing", methods=["GET"], name="api-routing")
+    async def api_routing(request: Request) -> JSONResponse:
+        denied = _foreign_origin(request)
+        if denied is not None:
+            return denied
+        try:
+            from . import v4ops
+
+            body = v4ops.routing_view(store)
+        except StoreError as exc:
+            return _from_store(exc)
+        return JSONResponse(body)
 
     def guard(request: Request, *, changing: bool) -> Optional[JSONResponse]:
         if not _authorized(request):
@@ -444,7 +507,29 @@ def register(mcp: FastMCP, store: Store) -> None:
         store.reopen_slice(_need_int(body, "project_id"), _need_int(body, "task_id"))
 
     def donor_tier(body: dict[str, Any]) -> dict:
-        return v3ops.set_donor_tier(store, _need_str(body, "agent_id"), _need_str(body, "tier"))
+        ttl = PIN_TTL_SECONDS_DEFAULT
+        if "pin_ttl_seconds" in body:
+            ttl = body["pin_ttl_seconds"]
+            if isinstance(ttl, bool) or not isinstance(ttl, int):
+                raise ValueError("pin_ttl_seconds must be an int")
+            if ttl < 0:
+                raise ValueError("pin_ttl_seconds must be >= 0")
+        return v3ops.set_donor_tier(
+            store, _need_str(body, "agent_id"), _need_str(body, "tier"), pin_ttl_seconds=ttl
+        )
+
+    def routing_flag(body: dict[str, Any]) -> dict:
+        from . import v4ops
+
+        enabled = body.get("enabled")
+        if not isinstance(enabled, bool):
+            raise ValueError("enabled must be a bool")
+        return v4ops.set_routing(store, _need_int(body, "project_id"), enabled)
+
+    def pin_release(body: dict[str, Any]) -> dict:
+        from . import v4ops
+
+        return v4ops.release_pin(store, _need_str(body, "agent_id"))
 
     def create_proposal(body: dict[str, Any]) -> dict:
         payload = body.get("payload")
@@ -465,6 +550,8 @@ def register(mcp: FastMCP, store: Store) -> None:
     route("/steer/override-decision", "steer-override-decision", override)
     route("/steer/reopen-slice", "steer-reopen-slice", reopen)
     route("/steer/donor-tier", "steer-donor-tier", donor_tier)
+    route("/steer/routing", "steer-routing", routing_flag)
+    route("/steer/donor-pin-release", "steer-donor-pin-release", pin_release)
     route("/steer/proposals", "steer-proposals-create", create_proposal)
 
     @mcp.custom_route("/steer/proposals", methods=["GET"], name="steer-proposals-list")
@@ -543,6 +630,23 @@ def register(mcp: FastMCP, store: Store) -> None:
         except (TypeError, ValueError) as exc:
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
         return _ok(result)
+
+    @mcp.custom_route("/steer/tier-history", methods=["GET"], name="steer-tier-history")
+    async def tier_history(request: Request) -> JSONResponse:
+        denied = guard(request, changing=False)
+        if denied is not None:
+            return denied
+        if not _origin_allowed(request):
+            return _error(403, CSRF_ORIGIN)
+        agent_id = request.query_params.get("agent_id", "")
+        if not agent_id:
+            return JSONResponse({"ok": False, "error": "missing agent_id"}, status_code=400)
+        try:
+            from . import v4ops
+
+            return _ok({"entries": v4ops.tier_history(store, agent_id)})
+        except StoreError as exc:
+            return _from_store(exc)
 
     @mcp.custom_route("/steer/audit", methods=["GET"], name="steer-audit")
     async def audit(request: Request) -> JSONResponse:

@@ -1,4 +1,4 @@
-from . import checks, context, discussion, governance, planning, retro, review, tasks, templates
+from . import checks, context, discussion, governance, planning, retro, review, routing, tasks, templates
 
 __all__ = [
     "checks",
@@ -8,6 +8,7 @@ __all__ = [
     "planning",
     "retro",
     "review",
+    "routing",
     "tasks",
     "templates",
 ]
