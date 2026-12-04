@@ -22,11 +22,17 @@ reviewers judge real check results instead of an agent's claim that
   ``-c``, stdin ``-``, ``--``, and any flag before the script or ``-m``
   is ``CHECKS_ARG_FORBIDDEN``. Arguments that contain a ``data:`` URI are
   ``CHECKS_ARG_FORBIDDEN``. Arguments that resolve outside the checks root
-  or name a hub secret file are ``CHECKS_PATH_FORBIDDEN``. This is still
-  only a cwd and argument guardrail for a trusted workspace repo. It is
-  not an OS or container sandbox. A script file inside the checks root
-  still runs as the hub user and can read ``/proc/<ppid>/environ`` or
-  walk the filesystem. Do not point untrusted remote donors at
+  or name a hub secret file are ``CHECKS_PATH_FORBIDDEN``, including
+  absolute paths smuggled after ``=``, ``:``, ``,``, or ``;``. Pytest
+  (``pytest`` and ``python -m pytest``) is pinned to the checks root:
+  the hub forces ``--rootdir``, ``--confcutdir``, and ``-c`` to a config
+  inside that root, and sets ``PYTEST_DISABLE_PLUGIN_AUTOLOAD=1``.
+  User ``-o`` / ``--override-ini``, ``-p``, ``-c``, ``--rootdir``,
+  ``--confcutdir``, and linter ``--config`` flags are rejected. This is
+  still only a cwd and argument guardrail for a trusted workspace repo.
+  It is not an OS or container sandbox. A script file inside the checks
+  root still runs as the hub user and can read ``/proc/<ppid>/environ``
+  or walk the filesystem. Do not point untrusted remote donors at
   ``sandboxed``.
 - ``disabled``: the only mode safe for untrusted remote donors on a
   single-user hub host. Non-steward ``run_checks`` is rejected
@@ -212,6 +218,24 @@ _SANDBOX_EXES = frozenset({
 })
 _SANDBOX_PY = frozenset({"python", "python3"})
 _SANDBOX_PY_MODULES = frozenset({"pytest", "unittest"})
+_SANDBOX_LINTERS = frozenset({"ruff", "mypy", "flake8", "black"})
+_PYTEST_FORBIDDEN_LONG = frozenset({
+    "--override-ini",
+    "--config-file",
+    "--rootdir",
+    "--confcutdir",
+    "--pyargs",
+    "--import-mode",
+    "--pythonwarnings",
+})
+_LINTER_FORBIDDEN_LONG = frozenset({
+    "--plugins",
+    "--config",
+    "--config-file",
+    "--settings",
+    "--rcfile",
+})
+_PYTEST_CONFIG_FILES = ("pytest.ini", "pyproject.toml", "setup.cfg", "tox.ini")
 
 
 def _contains_data_uri(argv: list[str]) -> bool:
@@ -245,13 +269,99 @@ def _points_outside(text: str, workdir: Path, root: str) -> bool:
     return not _inside_root(root, resolved)
 
 
+def _colon_belongs_to_drive(buf: list[str]) -> bool:
+    """True when the next ``:`` is a Windows drive separator, not a delimiter."""
+    raw = "".join(buf)
+    if len(raw) == 1 and raw.isalpha():
+        return True
+    slashed = raw.replace("/", "\\")
+    prefix = "\\\\?\\"
+    return len(slashed) == len(prefix) + 1 and slashed.startswith(prefix) and slashed[-1].isalpha()
+
+
+def _split_path_segments(text: str) -> list[str]:
+    """Split on ``=``, ``:``, ``,``, and ``;`` without breaking drive letters."""
+    unfolded = _unfold_argument(text)
+    segments: list[str] = []
+    buf: list[str] = []
+    for char in unfolded:
+        if char == ":" and _colon_belongs_to_drive(buf):
+            buf.append(char)
+            continue
+        if char in "=,:;":
+            segments.append("".join(buf))
+            buf = []
+            continue
+        buf.append(char)
+    segments.append("".join(buf))
+    cleaned = []
+    for segment in segments:
+        piece = segment.strip().strip("\"'")
+        if piece:
+            cleaned.append(piece)
+    return cleaned
+
+
+def _is_rooted_path(text: str) -> bool:
+    """Absolute, home, UNC, ``\\\\?\\``, or drive-relative (``C:foo`` / ``C:\\foo``)."""
+    if text.startswith("~") or text.startswith("/") or text.startswith("\\"):
+        return True
+    if len(text) >= 2 and text[0].isalpha() and text[1] == ":":
+        return True
+    return os.path.isabs(text)
+
+
+def _resolve_rooted(text: str) -> str:
+    expanded = os.path.expanduser(text) if text.startswith("~") else text
+    if os.name != "nt" and len(expanded) >= 2 and expanded[0].isalpha() and expanded[1] == ":":
+        return expanded
+    if not os.path.isabs(expanded):
+        expanded = os.path.abspath(expanded)
+    return os.path.realpath(expanded)
+
+
+def _segment_outside(segment: str, workdir: Path, root: str) -> bool:
+    if _is_rooted_path(segment):
+        if os.name != "nt" and len(segment) >= 2 and segment[0].isalpha() and segment[1] == ":":
+            return True
+        try:
+            resolved = _resolve_rooted(segment)
+        except OSError:
+            return True
+        if _is_secret_path(resolved):
+            return True
+        return not _inside_root(root, resolved)
+    if _points_outside(segment, workdir, root):
+        return True
+    candidate = segment if os.path.isabs(segment) else str(workdir / segment)
+    try:
+        resolved = os.path.realpath(candidate)
+    except OSError:
+        return False
+    return _is_secret_path(resolved)
+
+
+def _is_secret_path(resolved: str) -> bool:
+    wanted = os.path.normcase(resolved)
+    for item in _secret_file_targets():
+        try:
+            if os.path.normcase(os.path.realpath(item)) == wanted:
+                return True
+        except OSError:
+            continue
+    return False
+
+
 def _arg_points_outside(arg: str, workdir: Path, root: str) -> bool:
-    payload = arg
-    if arg.startswith("-"):
-        if "=" not in arg:
-            return False
-        payload = arg.split("=", 1)[1]
-    return _points_outside(payload, workdir, root)
+    """True when any path piece of ``arg`` escapes the checks root or a secret file.
+
+    Pieces are split on ``=``, ``:``, ``,``, and ``;``. A Windows drive letter
+    (``C:`` or ``\\\\?\\C:``) stays attached to its path.
+    """
+    for segment in _split_path_segments(arg):
+        if _segment_outside(segment, workdir, root):
+            return True
+    return False
 
 
 def _script_inside(script: str, workdir: Path, root: str) -> bool:
@@ -263,6 +373,120 @@ def _script_inside(script: str, workdir: Path, root: str) -> bool:
     except OSError:
         return False
     return os.path.isfile(resolved) and _inside_root(root, resolved)
+
+
+def _long_flag(arg: str) -> str:
+    if not arg.startswith("--"):
+        return ""
+    return arg.split("=", 1)[0]
+
+
+def _short_option_letters(arg: str) -> str:
+    """Option letters in a short cluster. ``-o``, ``-p``, ``-c``, and ``-W`` consume the rest."""
+    if not arg.startswith("-") or arg.startswith("--") or len(arg) < 2:
+        return ""
+    body = arg[1:].split("=", 1)[0]
+    letters: list[str] = []
+    for char in body:
+        letters.append(char)
+        if char in {"o", "p", "c", "W"}:
+            break
+    return "".join(letters)
+
+
+def _is_pytest_invocation(exe: str, argv: list[str]) -> bool:
+    if exe == "pytest":
+        return True
+    return exe in _SANDBOX_PY and len(argv) >= 3 and argv[1] == "-m" and argv[2] == "pytest"
+
+
+def _warning_module_ref(spec: str) -> bool:
+    """True when a ``-W`` filter names a category/module Python would import."""
+    if not spec:
+        return False
+    parts = spec.split(":")
+    if len(parts) >= 3 and "." in parts[2]:
+        return True
+    if len(parts) >= 4 and parts[3].strip():
+        return True
+    return "." in spec and ":" in spec
+
+
+def _warning_spec(arg: str, following: str | None) -> str:
+    if arg.startswith("--pythonwarnings"):
+        if "=" in arg:
+            return arg.split("=", 1)[1]
+        return following or ""
+    if arg.startswith("-W") and len(arg) > 2:
+        value = arg[2:]
+        return value[1:] if value.startswith("=") else value
+    return following or ""
+
+
+def _pytest_flag_forbidden(arg: str, following: str | None) -> bool:
+    long = _long_flag(arg)
+    if long in _PYTEST_FORBIDDEN_LONG - {"--pythonwarnings"}:
+        return True
+    if long == "--pythonwarnings":
+        return _warning_module_ref(_warning_spec(arg, following))
+    letters = _short_option_letters(arg)
+    if "o" in letters or "p" in letters or "c" in letters:
+        return True
+    if "W" in letters:
+        return _warning_module_ref(_warning_spec(arg, following))
+    return False
+
+
+def _linter_flag_forbidden(arg: str) -> bool:
+    return _long_flag(arg) in _LINTER_FORBIDDEN_LONG
+
+
+def _forbidden_tool_flag(exe: str, argv: list[str], args: list[str]) -> bool:
+    pytest = _is_pytest_invocation(exe, argv)
+    linter = exe in _SANDBOX_LINTERS
+    if not pytest and not linter:
+        return False
+    for index, arg in enumerate(args):
+        following = args[index + 1] if index + 1 < len(args) else None
+        if pytest and _pytest_flag_forbidden(arg, following):
+            return True
+        if linter and _linter_flag_forbidden(arg):
+            return True
+    return False
+
+
+def _file_has_pytest_config(path: str) -> bool:
+    name = os.path.basename(path).lower()
+    if name == "pytest.ini":
+        return True
+    try:
+        text = Path(path).read_text(encoding="utf-8", errors="replace").lower()
+    except OSError:
+        return False
+    if name == "pyproject.toml":
+        return "[tool.pytest" in text
+    if name in {"setup.cfg", "tox.ini"}:
+        return "[pytest]" in text or "[tool:pytest]" in text
+    return False
+
+
+def _ensure_pytest_config(root: str) -> str:
+    """A pytest config file inside ``root``. Parents above the jail are never used."""
+    real_root = os.path.realpath(root)
+    for name in _PYTEST_CONFIG_FILES:
+        candidate = os.path.join(real_root, name)
+        if os.path.isfile(candidate) and _inside_root(real_root, candidate) and _file_has_pytest_config(candidate):
+            return candidate
+    generated = os.path.join(real_root, ".forgeswarm-pytest.ini")
+    if not os.path.isfile(generated):
+        Path(generated).write_text("[pytest]\n", encoding="utf-8")
+    return generated
+
+
+def _pin_pytest_argv(argv: list[str], root: str) -> list[str]:
+    real_root = os.path.realpath(root)
+    config = _ensure_pytest_config(real_root)
+    return [*argv, "--rootdir", real_root, "--confcutdir", real_root, "-c", config]
 
 
 def _sandbox_violation(exe: str, argv: list[str], workdir: Path, root: str) -> str | None:
@@ -291,6 +515,8 @@ def _sandbox_violation(exe: str, argv: list[str], workdir: Path, root: str) -> s
             rest = argv[2:]
     else:
         rest = argv[1:]
+    if _forbidden_tool_flag(exe, argv, rest):
+        return "CHECKS_ARG_FORBIDDEN"
     for arg in rest:
         if _arg_points_outside(arg, workdir, root):
             return "CHECKS_PATH_FORBIDDEN"
@@ -363,7 +589,12 @@ def _kill_process_tree(proc: subprocess.Popen) -> None:
         proc.wait(timeout=5)
 
 
-def _execute(argv: list[str], workdir: Path, timeout_seconds: int) -> tuple[int, str, str, float]:
+def _execute(
+    argv: list[str],
+    workdir: Path,
+    timeout_seconds: int,
+    extra_env: dict[str, str] | None = None,
+) -> tuple[int, str, str, float]:
     """Run a verification command off the ASGI thread.
 
     On POSIX the child is a new session so a timeout can SIGKILL the whole
@@ -371,12 +602,17 @@ def _execute(argv: list[str], workdir: Path, timeout_seconds: int) -> tuple[int,
     ``taskkill /T``.
     """
     start = time.monotonic()
+    child_env = scrubbed_child_env()
+    if extra_env:
+        for key, value in extra_env.items():
+            if not key.upper().startswith("FORGESWARM_"):
+                child_env[key] = value
     popen_kwargs: dict = {
         "cwd": str(workdir),
         "stdout": subprocess.PIPE,
         "stderr": subprocess.PIPE,
         "shell": False,
-        "env": scrubbed_child_env(),
+        "env": child_env,
     }
     if os.name == "posix":
         popen_kwargs["start_new_session"] = True
@@ -426,8 +662,12 @@ def register(mcp: FastMCP, store: Store) -> None:
         and python3. Python may run a script file inside
         ``FORGESWARM_CHECKS_ROOT`` or ``-m pytest`` / ``-m unittest`` only
         (``CHECKS_ARG_FORBIDDEN`` otherwise, including ``-c``, ``-m timeit``,
-        ``make``, ``node``, ``npm``, and ``npx``). ``data:`` arguments are
-        forbidden. Paths outside the checks root are ``CHECKS_PATH_FORBIDDEN``.
+        ``make``, ``node``, ``npm``, and ``npx``). Pytest is pinned to the
+        checks root (``--rootdir``, ``--confcutdir``, ``-c``, and
+        ``PYTEST_DISABLE_PLUGIN_AUTOLOAD=1``). ``-o``, ``-p``, and linter
+        ``--config`` flags are rejected. ``data:`` arguments are forbidden.
+        Paths outside the checks root, including those smuggled after ``=``,
+        are ``CHECKS_PATH_FORBIDDEN``.
         It is a cwd and argument guardrail for a trusted workspace, not an OS
         or container sandbox: a script file in the checks root still runs as
         the hub user. Every mode strips
@@ -503,14 +743,19 @@ def register(mcp: FastMCP, store: Store) -> None:
                     "CHECKS_ARG_FORBIDDEN",
                     "sandboxed python may only run a script file inside"
                     " FORGESWARM_CHECKS_ROOT, or -m pytest / -m unittest."
-                    " data: URIs and other executables are rejected."
+                    " Pytest config, plugin, and override flags are rejected."
                     " disabled is the only mode safe for untrusted remote donors.",
                 ))
+
+        extra_env = None
+        if mode == "sandboxed" and _is_pytest_invocation(exe, argv):
+            argv = _pin_pytest_argv(argv, root)
+            extra_env = {"PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"}
 
         started = time.monotonic()
         try:
             exit_code, stdout, stderr, duration = await asyncio.to_thread(
-                _execute, argv, workdir, timeout_seconds
+                _execute, argv, workdir, timeout_seconds, extra_env
             )
         except FileNotFoundError:
             raise StoreError(f"Executable '{argv[0]}' not found on this machine.")

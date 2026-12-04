@@ -331,6 +331,37 @@ def test_sandboxed_allowlist_rejects_code_flags_without_running(tmp_path: Path) 
     ) is None
     assert _sandbox_violation("pytest", ["pytest", "-q", "test_marker.py"], work, str(root)) is None
     assert _sandbox_violation("ruff", ["ruff", "check", "probe.py"], work, str(root)) is None
+    outside = "/tmp/x/outside"
+    assert _sandbox_violation(
+        "python",
+        ["python", "-m", "pytest", "-q", f"--override-ini=testpaths={outside}"],
+        work,
+        str(root),
+    ) == "CHECKS_ARG_FORBIDDEN"
+    assert _sandbox_violation(
+        "python",
+        ["python", "-m", "pytest", "-q", "-o", f"testpaths={outside}"],
+        work,
+        str(root),
+    ) == "CHECKS_ARG_FORBIDDEN"
+    assert _sandbox_violation(
+        "pytest",
+        ["pytest", "-q", "-p", "pwnpkg", "-o", f"pythonpath={outside}"],
+        work,
+        str(root),
+    ) == "CHECKS_ARG_FORBIDDEN"
+    assert _sandbox_violation(
+        "pytest", ["pytest", "-q", f"note={outside}"], work, str(root)
+    ) == "CHECKS_PATH_FORBIDDEN"
+    assert _sandbox_violation(
+        "ruff", ["ruff", "check", "--config", outside], work, str(root)
+    ) == "CHECKS_ARG_FORBIDDEN"
+    assert _sandbox_violation(
+        "pytest", ["pytest", "-q", "-W", "error"], work, str(root)
+    ) is None
+    assert _sandbox_violation(
+        "pytest", ["pytest", "-q", "-W", "ignore::pkg.Bad"], work, str(root)
+    ) == "CHECKS_ARG_FORBIDDEN"
 
 
 def test_sandboxed_mode_rejects_inline_code_and_runs_repo_checks(
@@ -518,6 +549,99 @@ async def _sandbox_allowlist(tmp_path: Path, monkeypatch) -> None:
     finally:
         conn.close()
     assert count is not None and count[0] >= len(blocked_commands)
+
+
+def test_sandboxed_pytest_stays_inside_the_checks_root(tmp_path: Path, monkeypatch) -> None:
+    asyncio.run(_sandbox_pytest_root(tmp_path, monkeypatch))
+
+
+async def _sandbox_pytest_root(tmp_path: Path, monkeypatch) -> None:
+    import shutil
+
+    repo = tmp_path / "repo"
+    jail = repo / "jail"
+    work = jail / "work"
+    outside = tmp_path / "outside"
+    work.mkdir(parents=True)
+    outside.mkdir()
+    marker = repo / "conftest-loaded"
+    (repo / "pyproject.toml").write_text(
+        "[tool.pytest.ini_options]\naddopts = -q\n",
+        encoding="utf-8",
+    )
+    (repo / "conftest.py").write_text(
+        "from pathlib import Path\n"
+        f"def pytest_configure(config):\n    Path({str(marker)!r}).write_text('loaded', encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+    (work / "test_inside.py").write_text(
+        "def test_inside():\n    assert True\n",
+        encoding="utf-8",
+    )
+    (outside / "test_pwn.py").write_text(
+        "def test_pwn():\n    print('PWNED-TESTPATHS')\n    assert False\n",
+        encoding="utf-8",
+    )
+    _put_tool_on_path(monkeypatch, "pytest")
+    monkeypatch.setenv("FORGESWARM_CHECKS_MODE", "sandboxed")
+    monkeypatch.setenv("FORGESWARM_CHECKS_ROOT", str(jail))
+    monkeypatch.delenv("FORGESWARM_FEDERATION_MODE", raising=False)
+    db = tmp_path / "pytest-root.db"
+    server = create_server(db_path=db)
+    from mcp.shared.memory import create_connected_server_and_client_session
+
+    smuggled = [
+        f"python -m pytest -q --noconftest --override-ini=testpaths={outside}",
+        f"python -m pytest -q --noconftest -o testpaths={outside}",
+        f"python -m pytest -q -p pwnpkg -o pythonpath={outside}",
+    ]
+    async with create_connected_server_and_client_session(server._mcp_server) as session:
+        task_id = await _prepare(session)
+        plain = await _call(
+            session,
+            "run_checks",
+            task_id=task_id,
+            command="python -m pytest -q",
+            cwd=str(work),
+            agent_id="impl-1",
+        )
+        assert plain["passed"] is True, plain
+        assert "PWNED" not in plain["stdout"]
+        assert not marker.exists()
+        if shutil.which("pytest"):
+            direct = await _call(
+                session,
+                "run_checks",
+                task_id=task_id,
+                command="pytest -q",
+                cwd=str(work),
+                agent_id="impl-1",
+            )
+            assert direct["passed"] is True, direct
+            assert not marker.exists()
+        for command in smuggled:
+            blocked = await session.call_tool(
+                "run_checks",
+                {
+                    "task_id": task_id,
+                    "command": command,
+                    "cwd": str(work),
+                    "agent_id": "impl-1",
+                },
+            )
+            assert blocked.isError, command
+            text = blocked.content[0].text
+            assert "CHECKS_ARG_FORBIDDEN" in text, text
+            assert "PWNED" not in text
+    assert not marker.exists()
+    conn = sqlite3.connect(db)
+    try:
+        count = conn.execute(
+            "SELECT n FROM federation_rejections WHERE code='CHECKS_ARG_FORBIDDEN'"
+        ).fetchone()
+    finally:
+        conn.close()
+    assert count is not None and count[0] >= len(smuggled)
 
 
 def test_disabled_mode_blocks_workers_and_still_accepts_review(tmp_path: Path, monkeypatch) -> None:
