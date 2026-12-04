@@ -19,7 +19,11 @@ import pytest
 from forgeswarm.federation import ConfigError, Federation, load_config
 from forgeswarm.server import create_server
 from forgeswarm.store import Store
-from forgeswarm.tools.checks import review_under_checks_mode, scrubbed_child_env
+from forgeswarm.tools.checks import (
+    _argv_points_at_secret,
+    review_under_checks_mode,
+    scrubbed_child_env,
+)
 
 
 def _acceptance():
@@ -170,6 +174,16 @@ def test_sandboxed_mode_requires_an_existing_directory(tmp_path: Path, monkeypat
     with pytest.raises(ConfigError) as caught:
         load_config("http")
     assert caught.value.line == "CHECKS_ROOT_MISSING"
+
+
+def test_secret_argument_match_accepts_escaped_and_slash_spellings(tmp_path: Path, monkeypatch) -> None:
+    raw = r"C:\keys\federation.key"
+    monkeypatch.setenv("FORGESWARM_FEDERATION_KEY_FILE", raw)
+    monkeypatch.delenv("FORGESWARM_STEER_TOKEN_FILE", raising=False)
+    escaped = "print(open('C:\\\\keys\\\\federation.key').read())"
+    assert _argv_points_at_secret(["python", escaped], tmp_path)
+    assert _argv_points_at_secret(["python", "C:/keys/federation.key"], tmp_path)
+    assert not _argv_points_at_secret(["python", "-c", "print(1)"], tmp_path)
 
 
 def test_sandboxed_mode_rejects_parent_and_symlink_escapes(tmp_path: Path, monkeypatch) -> None:

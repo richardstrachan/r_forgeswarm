@@ -142,27 +142,64 @@ def _secret_file_targets() -> list[str]:
     return targets
 
 
+def _secret_needles(path: str) -> set[str]:
+    """Spellings of a secret path an argument might use."""
+    forms = {path, path.replace("\\", "/"), path.replace("/", "\\")}
+    try:
+        real = os.path.realpath(path)
+    except OSError:
+        real = ""
+    if real:
+        forms.update({real, real.replace("\\", "/"), real.replace("/", "\\")})
+    needles = set()
+    for form in forms:
+        if not form:
+            continue
+        needles.add(form)
+        if os.name == "nt":
+            needles.add(os.path.normcase(form))
+    return needles
+
+
+def _unfold_argument(arg: str) -> str:
+    """Collapse escaped backslashes from a quoted command string.
+
+    ``repr`` of a Windows path doubles every backslash, so the argument text
+    is ``C:\\\\keys\\\\file`` while the configured path is ``C:\\keys\\file``.
+    """
+    unfolded = arg
+    while "\\\\" in unfolded:
+        unfolded = unfolded.replace("\\\\", "\\")
+    if os.name == "nt":
+        return os.path.normcase(unfolded)
+    return unfolded
+
+
 def _argv_points_at_secret(argv: list[str], workdir: Path) -> bool:
     """True when an argument names a configured hub secret file."""
     secrets = _secret_file_targets()
     if not secrets:
         return False
-    real_secrets = set()
+    needles: set[str] = set()
+    real_secrets: set[str] = set()
     for item in secrets:
+        needles.update(_secret_needles(item))
         try:
-            real_secrets.add(os.path.realpath(item))
+            real_secrets.add(os.path.normcase(os.path.realpath(item)))
         except OSError:
             continue
     for arg in argv:
-        for item in secrets:
-            if item and item in arg:
+        folded = _unfold_argument(arg)
+        if any(needle and (needle in arg or needle in folded) for needle in needles):
+            return True
+        for text in (arg, folded):
+            candidate = text if os.path.isabs(text) else str(workdir / text)
+            try:
+                resolved = os.path.normcase(os.path.realpath(candidate))
+            except OSError:
+                continue
+            if resolved in real_secrets:
                 return True
-        candidate = arg if os.path.isabs(arg) else str(workdir / arg)
-        try:
-            if os.path.realpath(candidate) in real_secrets:
-                return True
-        except OSError:
-            continue
     return False
 
 
