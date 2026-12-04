@@ -304,12 +304,43 @@ class FedConfig:
         )
 
 
+# Additive v0.5.1 counter table. Opening a live v0.5 database creates it empty.
+REJECTION_SCHEMA = """
+CREATE TABLE IF NOT EXISTS federation_rejections (
+    code TEXT PRIMARY KEY,
+    n INTEGER NOT NULL CHECK (n >= 0)
+);
+"""
+
+# Tool denials recorded in /api/federation rejections alongside transport codes.
+# Frozen v0.5 tests pin the key set, not the counter contents.
+_TOOL_REJECTION_CODES = frozenset({
+    "AGENT_MISMATCH",
+    "CHECKS_DISABLED",
+    "CHECKS_CWD_FORBIDDEN",
+    "CHECKS_PATH_FORBIDDEN",
+    "CHECKS_ARG_FORBIDDEN",
+})
+
+
+def counts_tool_rejection(code: str) -> bool:
+    return code in _TOOL_REJECTION_CODES or code.startswith("LEASE_")
+
+
+def _store_error_code(message: str) -> str:
+    head, sep, _rest = message.partition(":")
+    if not sep:
+        return ""
+    return head.strip()
+
+
 def install_v05_schema(conn: sqlite3.Connection, add: Any) -> None:
     add("projects", "federation_required", "INTEGER NOT NULL DEFAULT 0")
     add("tasks", "lease_iteration", "INTEGER NOT NULL DEFAULT 0")
     add("tasks", "lease_jti", "TEXT")
     conn.executescript(V05_SCHEMA)
     conn.executescript(LEASE_TRIGGER)
+    conn.executescript(REJECTION_SCHEMA)
 
 
 def bind(runtime: "Federation") -> None:
@@ -337,6 +368,12 @@ def principal_now() -> str:
 
 
 def load_config(transport: str) -> FedConfig:
+    from .tools.checks import ChecksConfigError, validate_checks_config
+
+    try:
+        validate_checks_config()
+    except ChecksConfigError as exc:
+        raise ConfigError(exc.line) from None
     mode = os.environ.get("FORGESWARM_FEDERATION_MODE", "off")
     if mode not in ("off", "optional", "required"):
         raise ConfigError("CONFIG_INVALID")
@@ -678,6 +715,7 @@ class Federation:
         self.store = store
         self.config = config
         self.rejections: dict[str, int] = {}
+        self.rejections = self.rejection_snapshot()
         self._rwlock: Optional[AsyncRWLock] = None
         self._fail_ready = False
         self._gate_installed = False
@@ -688,7 +726,29 @@ class Federation:
         return self._rwlock
 
     def note_rejection(self, code: str) -> None:
-        self.rejections[code] = self.rejections.get(code, 0) + 1
+        """Count a rejection and persist it so a hub restart keeps the total."""
+        if not code:
+            return
+        try:
+            with self.store._immediate():
+                self.store._conn.execute(
+                    "INSERT INTO federation_rejections (code, n) VALUES (?, 1)"
+                    " ON CONFLICT(code) DO UPDATE SET n = n + 1",
+                    (code,),
+                )
+        except sqlite3.Error:
+            self.rejections[code] = self.rejections.get(code, 0) + 1
+            return
+        self.rejections = self.rejection_snapshot()
+
+    def rejection_snapshot(self) -> dict[str, int]:
+        try:
+            rows = self.store._conn.execute(
+                "SELECT code, n FROM federation_rejections"
+            ).fetchall()
+        except sqlite3.Error:
+            return dict(self.rejections)
+        return {str(row["code"]): int(row["n"]) for row in rows}
 
     def checkpoint(self) -> None:
         try:
@@ -1501,7 +1561,7 @@ class Federation:
             "invites": {"active": active_invites},
             "federated_projects": projects,
             "events": {"count": count, "head": head},
-            "rejections": dict(self.rejections),
+            "rejections": self.rejection_snapshot(),
         }
 
     def readiness(self) -> dict[str, Any]:
@@ -1608,8 +1668,11 @@ class Federation:
             wrapped.__doc__ = original.__doc__
             tool.fn = wrapped
             tool.is_async = True
+            # Injected for every mode so run_checks can see a steward bearer
+            # without adding a schema property. The kwarg is not part of the
+            # input model, so the pinned tool schemas stay unchanged.
+            tool.context_kwarg = "_fs_ctx"
             if self.config.mode != "off":
-                tool.context_kwarg = "_fs_ctx"
                 if name in LEASE_ENFORCED:
                     base = tool.fn_metadata.arg_model
                     tool.fn_metadata.arg_model = create_model(
@@ -1647,8 +1710,13 @@ class Federation:
         try:
             if self.config.mode == "off":
                 self._fail_closed(name, kwargs)
-                return await self._call(original, kwargs, was_async)
-            principal = self._principal(ctx)
+                principal = self._authenticated_principal(ctx)
+                marker = _principal_var().set(principal)
+                try:
+                    return await self._call(original, kwargs, was_async)
+                finally:
+                    _principal_var().reset(marker)
+            principal = self._authenticated_principal(ctx)
             raw_agent = kwargs.get("agent_id", None)
             self._screen(name, principal)
             donor = principal not in ("@steward", "@anonymous")
@@ -1665,7 +1733,14 @@ class Federation:
                 name, original, kwargs, was_async, principal, raw_agent, lease_token
             )
         except FedError as exc:
+            if counts_tool_rejection(exc.code):
+                self.note_rejection(exc.code)
             raise StoreError(coded(exc.code, exc.code)) from None
+        except StoreError as exc:
+            code = _store_error_code(str(exc))
+            if counts_tool_rejection(code):
+                self.note_rejection(code)
+            raise
 
     async def _execute(
         self,
@@ -1726,6 +1801,31 @@ class Federation:
         if isinstance(principal, str) and principal:
             return principal
         return "@anonymous"
+
+    def _authenticated_principal(self, ctx: Any) -> str:
+        principal = self._principal(ctx)
+        if principal != "@anonymous":
+            return principal
+        if self._bearer_is_steward(ctx):
+            return "@steward"
+        return principal
+
+    def _bearer_is_steward(self, ctx: Any) -> bool:
+        request = None
+        if ctx is not None:
+            try:
+                request = ctx.request_context.request
+            except Exception:
+                request = None
+        if request is None:
+            return False
+        try:
+            header = request.headers.get("authorization")
+        except Exception:
+            return False
+        from .steering import bearer_matches, expected_token
+
+        return bearer_matches(header, expected_token())
 
     def _screen(self, name: str, principal: str) -> None:
         if principal == "@steward":
@@ -1851,11 +1951,11 @@ class Federation:
     def _check_lease(self, name: str, kwargs: dict[str, Any], principal: str, token: str) -> None:
         task_id = kwargs.get("task_id")
         if not _is_int(task_id):
-            self._lease_event(0, "LEASE_MISMATCH")
+            self._lease_event(0, "LEASE_MISMATCH", principal)
             raise FedError("LEASE_MISMATCH")
         row = self.store._conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
         if row is None:
-            self._lease_event(int(task_id), "LEASE_MISMATCH")
+            self._lease_event(int(task_id), "LEASE_MISMATCH", principal)
             raise FedError("LEASE_MISMATCH")
         identity = row["claimed_by"] if principal == "@steward" else principal
         _text, now = hub_stamp()
@@ -1872,16 +1972,27 @@ class Federation:
             now=now,
         )
         if code != "OK":
-            self._lease_event(int(task_id), code)
+            self._lease_event(int(task_id), code, principal)
             raise FedError(code)
 
-    def _lease_event(self, task_id: int, code: str) -> None:
+    def _lease_event(self, task_id: int, code: str, principal: str) -> None:
+        """Attribute a lease denial to the authenticated caller.
+
+        Donor rejections record that donor as both actor and agent_id.
+        Only a real steward principal is stored as actor ``steward``.
+        """
+        if principal == "@steward":
+            actor, agent_id = "steward", ""
+        elif principal and principal != "@anonymous":
+            actor, agent_id = principal, principal
+        else:
+            actor, agent_id = "anonymous", ""
         now_text, _now = hub_stamp()
         with self.store._immediate():
             self._append_event_locked(
                 "lease_rejected",
-                "steward",
-                "",
+                actor,
+                agent_id,
                 str(task_id),
                 {"task_id": task_id, "code": code},
                 now_text,
@@ -1900,7 +2011,7 @@ class Federation:
             and unexpired
         )
         if not ok:
-            self._lease_event(task_id, "LEASE_MISMATCH")
+            self._lease_event(task_id, "LEASE_MISMATCH", principal)
             raise FedError("LEASE_MISMATCH")
         token = self._mint(task_id, holder, "LEASE_MISMATCH")
         return {"ok": True, "lease_token": token, "task_id": task_id, "agent_id": holder}
