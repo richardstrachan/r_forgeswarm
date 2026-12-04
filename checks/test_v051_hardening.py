@@ -21,6 +21,7 @@ from forgeswarm.server import create_server
 from forgeswarm.store import Store
 from forgeswarm.tools.checks import (
     _argv_points_at_secret,
+    _inline_code_forbidden,
     review_under_checks_mode,
     scrubbed_child_env,
 )
@@ -209,13 +210,14 @@ async def _sandbox(tmp_path: Path, monkeypatch) -> None:
     server = create_server(db_path=db)
     from mcp.shared.memory import create_connected_server_and_client_session
 
+    (work / "probe.py").write_text("print(7)\n", encoding="utf-8")
     async with create_connected_server_and_client_session(server._mcp_server) as session:
         task_id = await _prepare(session)
         allowed = await _call(
             session,
             "run_checks",
             task_id=task_id,
-            command='python -c "print(7)"',
+            command="python probe.py",
             cwd=str(work / ".." / "work"),
             agent_id="impl-1",
         )
@@ -287,6 +289,98 @@ async def _sandbox(tmp_path: Path, monkeypatch) -> None:
         assert again["CHECKS_PATH_FORBIDDEN"] == rows["CHECKS_PATH_FORBIDDEN"]
     finally:
         reopened.close()
+
+
+def test_inline_code_flags_are_classified_without_running() -> None:
+    assert _inline_code_forbidden("python3", ["python3", "-c", "print(1)"])
+    assert _inline_code_forbidden("python", ["python", "-Ic", "print(1)"])
+    assert _inline_code_forbidden("python", ["python", "-"])
+    assert _inline_code_forbidden("node", ["node", "-e", "1"])
+    assert _inline_code_forbidden("node", ["node", "--eval", "1"])
+    assert _inline_code_forbidden("node", ["node", "-p", "1"])
+    assert _inline_code_forbidden("bash", ["bash", "-c", "id"])
+    assert _inline_code_forbidden("sh", ["sh", "-c", "id"])
+    assert not _inline_code_forbidden("python", ["python", "probe.py"])
+    assert not _inline_code_forbidden("pytest", ["pytest", "-q", "test_marker.py"])
+    assert not _inline_code_forbidden("python", ["python", "--", "-c"])
+
+
+def test_sandboxed_mode_rejects_inline_code_and_runs_repo_checks(
+    tmp_path: Path, monkeypatch
+) -> None:
+    asyncio.run(_sandbox_inline(tmp_path, monkeypatch))
+
+
+async def _sandbox_inline(tmp_path: Path, monkeypatch) -> None:
+    root = tmp_path / "jail"
+    work = root / "work"
+    work.mkdir(parents=True)
+    (work / "probe.py").write_text("print('script-ok')\n", encoding="utf-8")
+    (work / "test_marker.py").write_text(
+        "def test_marker():\n    assert True\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("FORGESWARM_CHECKS_MODE", "sandboxed")
+    monkeypatch.setenv("FORGESWARM_CHECKS_ROOT", str(root))
+    monkeypatch.delenv("FORGESWARM_FEDERATION_MODE", raising=False)
+    db = tmp_path / "inline.db"
+    server = create_server(db_path=db)
+    from mcp.shared.memory import create_connected_server_and_client_session
+
+    async with create_connected_server_and_client_session(server._mcp_server) as session:
+        task_id = await _prepare(session)
+        script = await _call(
+            session,
+            "run_checks",
+            task_id=task_id,
+            command="python probe.py",
+            cwd=str(work),
+            agent_id="impl-1",
+        )
+        assert script["passed"] is True
+        assert "script-ok" in script["stdout"]
+        import shutil
+
+        pytest_cmd = "pytest -q --noconftest test_marker.py"
+        if shutil.which("pytest") is None:
+            pytest_cmd = "python -m pytest -q --noconftest test_marker.py"
+        suite = await _call(
+            session,
+            "run_checks",
+            task_id=task_id,
+            command=pytest_cmd,
+            cwd=str(work),
+            agent_id="impl-1",
+        )
+        assert suite["passed"] is True
+        commands = [
+            'python -c "print(1)"',
+            "python -",
+            'python -Ic "print(1)"',
+            'python3 -c "print(1)"',
+        ]
+        if shutil.which("python3") is None:
+            commands = [item for item in commands if not item.startswith("python3")]
+        for command in commands:
+            blocked = await session.call_tool(
+                "run_checks",
+                {
+                    "task_id": task_id,
+                    "command": command,
+                    "cwd": str(work),
+                    "agent_id": "impl-1",
+                },
+            )
+            assert blocked.isError, command
+            assert "CHECKS_ARG_FORBIDDEN" in blocked.content[0].text, command
+    conn = sqlite3.connect(db)
+    try:
+        count = conn.execute(
+            "SELECT n FROM federation_rejections WHERE code='CHECKS_ARG_FORBIDDEN'"
+        ).fetchone()
+    finally:
+        conn.close()
+    assert count is not None and count[0] >= 1
 
 
 def test_disabled_mode_blocks_workers_and_still_accepts_review(tmp_path: Path, monkeypatch) -> None:

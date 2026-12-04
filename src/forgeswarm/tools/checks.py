@@ -5,6 +5,26 @@ have those. It runs a small allowlist of build/test/lint commands with a hard
 timeout and records the evidence (exit code + output) on the task, so
 reviewers judge real check results instead of an agent's claim that
 "tests pass".
+
+``FORGESWARM_CHECKS_MODE``:
+
+- ``local`` (default): allowlisted commands and a scrubbed child environment.
+  Frozen acceptance suites use this mode. It is not safe for untrusted
+  callers. An allowlisted interpreter still runs as the hub OS user.
+- ``sandboxed``: ``local``, plus a cwd jail under ``FORGESWARM_CHECKS_ROOT``,
+  rejection of arguments that name the federation key or steer-token file,
+  and rejection of inline code flags (``-c``, ``-e``, ``--eval``, ``-p``,
+  and stdin ``-``) on ``python``, ``python3``, ``node``, and shells
+  (``CHECKS_ARG_FORBIDDEN``). This is a cwd and argument guardrail for a
+  trusted workspace repo. It is not an OS or container sandbox. A script
+  file inside the checks root still runs as the hub user and can read
+  ``/proc/<ppid>/environ`` or walk the filesystem. Do not point untrusted
+  remote donors at ``sandboxed``.
+- ``disabled``: the only mode safe for untrusted remote donors on a
+  single-user hub host. Non-steward ``run_checks`` is rejected
+  (``CHECKS_DISABLED``). A steward bearer may still record a check.
+  ``submit_for_review`` stays available. ``approve`` and ``complete_task``
+  still require a passing check.
 """
 
 from __future__ import annotations
@@ -72,12 +92,13 @@ def review_under_checks_mode() -> str:
     """How ``submit_for_review`` interacts with ``FORGESWARM_CHECKS_MODE``.
 
     Submission does not execute a command, so it stays allowed in every mode,
-    including ``disabled``. ``disabled`` rejects ``run_checks`` from callers
-    that are not the steward bearer. ``approve`` and ``complete_task`` still
-    require a passing check; a steward records that pass by calling
-    ``run_checks``. An invalid mode does not block submission — startup already
-    refuses to boot — and this returns ``"invalid"`` so the call site can log
-    the policy without raising.
+    including ``disabled``. ``disabled`` is the only mode safe for untrusted
+    remote donors on a single-user hub host: it rejects their ``run_checks``
+    while a steward bearer may still record one. ``sandboxed`` is only a cwd
+    and argument guardrail for a trusted repo, not a container. ``approve``
+    and ``complete_task`` still require a passing check. An invalid mode does
+    not block submission — startup already refuses to boot — and this returns
+    ``"invalid"`` so the call site can log the policy without raising.
     """
     try:
         return validate_checks_config()
@@ -173,6 +194,46 @@ def _unfold_argument(arg: str) -> str:
     if os.name == "nt":
         return os.path.normcase(unfolded)
     return unfolded
+
+
+# Inline code on these interpreters is not a check. Shells are listed so a
+# future allowlist entry cannot smuggle ``sh -c``. They are not allowlisted today.
+_INLINE_INTERPRETERS = frozenset({
+    "python", "python3", "node",
+    "bash", "sh", "dash", "zsh", "ksh", "ash", "busybox",
+    "cmd", "powershell", "pwsh",
+})
+_INLINE_EXACT = frozenset({"-c", "-e", "--eval", "-p", "-"})
+_INLINE_PREFIXES = ("--eval=", "-e=", "-c=", "-p=", "--print=", "--print")
+_INLINE_CLUSTER_C = frozenset({
+    "python", "python3", "bash", "sh", "dash", "zsh", "ksh", "ash", "busybox",
+    "cmd", "powershell", "pwsh",
+})
+
+
+def _inline_code_forbidden(exe: str, argv: list[str]) -> bool:
+    """True when sandboxed mode must refuse an inline code flag.
+
+    ``python -c``, ``node -e`` / ``--eval`` / ``-p``, and stdin ``-`` run
+    arbitrary code as the hub user. Clustered short options such as ``-Ic``
+    count as ``-c``. ``pytest`` and ``python script.py`` do not.
+    """
+    name = exe.lower().removesuffix(".exe")
+    if name not in _INLINE_INTERPRETERS and not name.startswith("python"):
+        return False
+    for arg in argv[1:]:
+        if arg == "--":
+            break
+        if arg in _INLINE_EXACT or arg.startswith(_INLINE_PREFIXES):
+            return True
+        if not arg.startswith("-") or arg.startswith("--") or len(arg) <= 2:
+            continue
+        letters = arg[1:]
+        if (name.startswith("python") or name in _INLINE_CLUSTER_C) and "c" in letters:
+            return True
+        if name == "node" and any(char in letters for char in "ep"):
+            return True
+    return False
 
 
 def _argv_points_at_secret(argv: list[str], workdir: Path) -> bool:
@@ -297,12 +358,17 @@ def register(mcp: FastMCP, store: Store) -> None:
         Include the relevant output in your submit_for_review content.
 
         ``FORGESWARM_CHECKS_MODE`` is ``local`` (default), ``sandboxed``, or
-        ``disabled``. ``disabled`` rejects non-steward callers with
-        ``CHECKS_DISABLED``; a steward bearer may still run checks.
-        ``sandboxed`` keeps the cwd inside ``FORGESWARM_CHECKS_ROOT``.
-        Every mode strips ``FORGESWARM_*`` from the child environment.
-        ``submit_for_review`` stays available when checks are disabled; approve
-        still needs a passing check, which the steward can record.
+        ``disabled``. ``disabled`` is the only mode safe for untrusted remote
+        donors on a single-user hub host: non-steward callers get
+        ``CHECKS_DISABLED``, and a steward bearer may still run checks.
+        ``sandboxed`` keeps cwd inside ``FORGESWARM_CHECKS_ROOT`` and rejects
+        inline code flags on python, python3, node, and shells
+        (``CHECKS_ARG_FORBIDDEN``). It is a cwd and argument guardrail for a
+        trusted workspace, not an OS or container sandbox: a script file in
+        the checks root still runs as the hub user. Every mode strips
+        ``FORGESWARM_*`` from the child environment. ``submit_for_review``
+        stays available when checks are disabled; approve still needs a
+        passing check, which the steward can record.
         """
         try:
             mode = validate_checks_config()
@@ -354,6 +420,15 @@ def register(mcp: FastMCP, store: Store) -> None:
                 raise StoreError(coded(
                     "CHECKS_PATH_FORBIDDEN",
                     "command arguments point at a hub secret file.",
+                ))
+            if _inline_code_forbidden(exe, argv):
+                raise StoreError(coded(
+                    "CHECKS_ARG_FORBIDDEN",
+                    "sandboxed run_checks rejects inline code flags"
+                    " (-c, -e, --eval, -p, and stdin -) on python, python3,"
+                    " node, and shells. Run a script file inside"
+                    " FORGESWARM_CHECKS_ROOT. disabled is the only mode safe"
+                    " for untrusted remote donors.",
                 ))
 
         started = time.monotonic()

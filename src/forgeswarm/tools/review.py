@@ -25,9 +25,12 @@ def register(mcp: FastMCP, store: Store) -> None:
         your honest note on risks and what you did not verify. The task moves
         to in_review until a different agent posts a verdict.
 
-        ``FORGESWARM_CHECKS_MODE=disabled`` does not reject this call. It only
-        stops non-steward ``run_checks``. ``approve`` and ``complete_task``
-        still require a passing check; a steward bearer can record one.
+        ``FORGESWARM_CHECKS_MODE=disabled`` is the only mode safe for untrusted
+        remote donors on a single-user hub host. It does not reject this call.
+        It stops non-steward ``run_checks``. ``sandboxed`` only jails cwd and
+        arguments for a trusted repo; it is not a container. ``approve`` and
+        ``complete_task`` still require a passing check; a steward bearer can
+        record one.
         """
         from .checks import review_under_checks_mode
 
