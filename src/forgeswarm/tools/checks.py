@@ -11,15 +11,23 @@ reviewers judge real check results instead of an agent's claim that
 - ``local`` (default): allowlisted commands and a scrubbed child environment.
   Frozen acceptance suites use this mode. It is not safe for untrusted
   callers. An allowlisted interpreter still runs as the hub OS user.
-- ``sandboxed``: ``local``, plus a cwd jail under ``FORGESWARM_CHECKS_ROOT``,
-  rejection of arguments that name the federation key or steer-token file,
-  and rejection of inline code flags (``-c``, ``-e``, ``--eval``, ``-p``,
-  and stdin ``-``) on ``python``, ``python3``, ``node``, and shells
-  (``CHECKS_ARG_FORBIDDEN``). This is a cwd and argument guardrail for a
-  trusted workspace repo. It is not an OS or container sandbox. A script
-  file inside the checks root still runs as the hub user and can read
-  ``/proc/<ppid>/environ`` or walk the filesystem. Do not point untrusted
-  remote donors at ``sandboxed``.
+- ``sandboxed``: a strict executable allowlist, not a flag denylist.
+  Only ``pytest``, ``ruff``, ``mypy``, ``flake8``, ``black``, ``python``,
+  and ``python3`` may run (``CHECKS_ARG_FORBIDDEN`` for ``make``, ``node``,
+  ``npm``, ``npx``, shells, and anything else). ``python`` / ``python3``
+  may only run an existing script file whose realpath is inside
+  ``FORGESWARM_CHECKS_ROOT`` (``python3 script.py [args...]``), or
+  ``python3 -m pytest`` / ``python3 -m unittest``. Every other ``-m``
+  module (``timeit``, ``http``, ``pdb``, ``code``, ``venv``, ...),
+  ``-c``, stdin ``-``, ``--``, and any flag before the script or ``-m``
+  is ``CHECKS_ARG_FORBIDDEN``. Arguments that contain a ``data:`` URI are
+  ``CHECKS_ARG_FORBIDDEN``. Arguments that resolve outside the checks root
+  or name a hub secret file are ``CHECKS_PATH_FORBIDDEN``. This is still
+  only a cwd and argument guardrail for a trusted workspace repo. It is
+  not an OS or container sandbox. A script file inside the checks root
+  still runs as the hub user and can read ``/proc/<ppid>/environ`` or
+  walk the filesystem. Do not point untrusted remote donors at
+  ``sandboxed``.
 - ``disabled``: the only mode safe for untrusted remote donors on a
   single-user hub host. Non-steward ``run_checks`` is rejected
   (``CHECKS_DISABLED``). A steward bearer may still record a check.
@@ -196,44 +204,97 @@ def _unfold_argument(arg: str) -> str:
     return unfolded
 
 
-# Inline code on these interpreters is not a check. Shells are listed so a
-# future allowlist entry cannot smuggle ``sh -c``. They are not allowlisted today.
-_INLINE_INTERPRETERS = frozenset({
-    "python", "python3", "node",
-    "bash", "sh", "dash", "zsh", "ksh", "ash", "busybox",
-    "cmd", "powershell", "pwsh",
+# Sandboxed mode does not use the local allowlist. A flag denylist is bypassed
+# by other allowlisted tools (``python -m timeit``, ``make --eval``, ``node
+# --import data:``, ``npx --yes node -e``).
+_SANDBOX_EXES = frozenset({
+    "pytest", "ruff", "mypy", "flake8", "black", "python", "python3",
 })
-_INLINE_EXACT = frozenset({"-c", "-e", "--eval", "-p", "-"})
-_INLINE_PREFIXES = ("--eval=", "-e=", "-c=", "-p=", "--print=", "--print")
-_INLINE_CLUSTER_C = frozenset({
-    "python", "python3", "bash", "sh", "dash", "zsh", "ksh", "ash", "busybox",
-    "cmd", "powershell", "pwsh",
-})
+_SANDBOX_PY = frozenset({"python", "python3"})
+_SANDBOX_PY_MODULES = frozenset({"pytest", "unittest"})
 
 
-def _inline_code_forbidden(exe: str, argv: list[str]) -> bool:
-    """True when sandboxed mode must refuse an inline code flag.
+def _contains_data_uri(argv: list[str]) -> bool:
+    return any("data:" in arg.lower() for arg in argv)
 
-    ``python -c``, ``node -e`` / ``--eval`` / ``-p``, and stdin ``-`` run
-    arbitrary code as the hub user. Clustered short options such as ``-Ic``
-    count as ``-c``. ``pytest`` and ``python script.py`` do not.
-    """
-    name = exe.lower().removesuffix(".exe")
-    if name not in _INLINE_INTERPRETERS and not name.startswith("python"):
+
+def _inside_root(root: str, candidate: str) -> bool:
+    return _cwd_inside_root(root, candidate)
+
+
+def _looks_like_path(text: str) -> bool:
+    if text in {".", ".."} or os.path.isabs(text):
+        return True
+    if "/" in text or "\\" in text:
+        return True
+    return ".." in Path(text).parts
+
+
+def _points_outside(text: str, workdir: Path, root: str) -> bool:
+    """True when ``text`` is a path that is not inside the checks root."""
+    if not text or text.startswith("-"):
         return False
-    for arg in argv[1:]:
-        if arg == "--":
-            break
-        if arg in _INLINE_EXACT or arg.startswith(_INLINE_PREFIXES):
-            return True
-        if not arg.startswith("-") or arg.startswith("--") or len(arg) <= 2:
-            continue
-        letters = arg[1:]
-        if (name.startswith("python") or name in _INLINE_CLUSTER_C) and "c" in letters:
-            return True
-        if name == "node" and any(char in letters for char in "ep"):
-            return True
-    return False
+    candidate = text if os.path.isabs(text) else str(workdir / text)
+    try:
+        resolved = os.path.realpath(candidate)
+    except OSError:
+        return True
+    exists = os.path.lexists(candidate) or os.path.exists(resolved)
+    if not _looks_like_path(text) and not exists:
+        return False
+    return not _inside_root(root, resolved)
+
+
+def _arg_points_outside(arg: str, workdir: Path, root: str) -> bool:
+    payload = arg
+    if arg.startswith("-"):
+        if "=" not in arg:
+            return False
+        payload = arg.split("=", 1)[1]
+    return _points_outside(payload, workdir, root)
+
+
+def _script_inside(script: str, workdir: Path, root: str) -> bool:
+    if not script or script == "-" or script == "--" or script.startswith("-"):
+        return False
+    candidate = script if os.path.isabs(script) else str(workdir / script)
+    try:
+        resolved = os.path.realpath(candidate)
+    except OSError:
+        return False
+    return os.path.isfile(resolved) and _inside_root(root, resolved)
+
+
+def _sandbox_violation(exe: str, argv: list[str], workdir: Path, root: str) -> str | None:
+    """Return a rejection code, or None when the sandboxed command is allowed.
+
+    ``local`` mode does not call this. Python may only be ``python script.py``
+    with the script file inside the checks root, or ``python -m pytest`` /
+    ``python -m unittest``.
+    """
+    if exe not in _SANDBOX_EXES:
+        return "CHECKS_ARG_FORBIDDEN"
+    if _contains_data_uri(argv):
+        return "CHECKS_ARG_FORBIDDEN"
+    if exe in _SANDBOX_PY:
+        if len(argv) < 2 or argv[1] in {"-", "--"} or (argv[1].startswith("-") and argv[1] != "-m"):
+            return "CHECKS_ARG_FORBIDDEN"
+        if argv[1] == "-m":
+            if len(argv) < 3 or argv[2] not in _SANDBOX_PY_MODULES:
+                return "CHECKS_ARG_FORBIDDEN"
+            rest = argv[3:]
+        elif _points_outside(argv[1], workdir, root):
+            return "CHECKS_PATH_FORBIDDEN"
+        elif not _script_inside(argv[1], workdir, root):
+            return "CHECKS_ARG_FORBIDDEN"
+        else:
+            rest = argv[2:]
+    else:
+        rest = argv[1:]
+    for arg in rest:
+        if _arg_points_outside(arg, workdir, root):
+            return "CHECKS_PATH_FORBIDDEN"
+    return None
 
 
 def _argv_points_at_secret(argv: list[str], workdir: Path) -> bool:
@@ -361,11 +422,15 @@ def register(mcp: FastMCP, store: Store) -> None:
         ``disabled``. ``disabled`` is the only mode safe for untrusted remote
         donors on a single-user hub host: non-steward callers get
         ``CHECKS_DISABLED``, and a steward bearer may still run checks.
-        ``sandboxed`` keeps cwd inside ``FORGESWARM_CHECKS_ROOT`` and rejects
-        inline code flags on python, python3, node, and shells
-        (``CHECKS_ARG_FORBIDDEN``). It is a cwd and argument guardrail for a
-        trusted workspace, not an OS or container sandbox: a script file in
-        the checks root still runs as the hub user. Every mode strips
+        ``sandboxed`` allows only pytest, ruff, mypy, flake8, black, python,
+        and python3. Python may run a script file inside
+        ``FORGESWARM_CHECKS_ROOT`` or ``-m pytest`` / ``-m unittest`` only
+        (``CHECKS_ARG_FORBIDDEN`` otherwise, including ``-c``, ``-m timeit``,
+        ``make``, ``node``, ``npm``, and ``npx``). ``data:`` arguments are
+        forbidden. Paths outside the checks root are ``CHECKS_PATH_FORBIDDEN``.
+        It is a cwd and argument guardrail for a trusted workspace, not an OS
+        or container sandbox: a script file in the checks root still runs as
+        the hub user. Every mode strips
         ``FORGESWARM_*`` from the child environment. ``submit_for_review``
         stays available when checks are disabled; approve still needs a
         passing check, which the steward can record.
@@ -393,6 +458,12 @@ def register(mcp: FastMCP, store: Store) -> None:
         if not argv:
             raise StoreError("Empty command.")
         exe = Path(argv[0]).name.lower().removesuffix(".exe")
+        if mode == "sandboxed" and exe not in _SANDBOX_EXES:
+            raise StoreError(coded(
+                "CHECKS_ARG_FORBIDDEN",
+                f"sandboxed run_checks only allows {sorted(_SANDBOX_EXES)}."
+                " disabled is the only mode safe for untrusted remote donors.",
+            ))
         if exe not in ALLOWED_COMMANDS:
             raise StoreError(
                 f"'{exe}' is not in the allowlist {sorted(ALLOWED_COMMANDS)}."
@@ -421,14 +492,19 @@ def register(mcp: FastMCP, store: Store) -> None:
                     "CHECKS_PATH_FORBIDDEN",
                     "command arguments point at a hub secret file.",
                 ))
-            if _inline_code_forbidden(exe, argv):
+            violation = _sandbox_violation(exe, argv, workdir, root)
+            if violation == "CHECKS_PATH_FORBIDDEN":
+                raise StoreError(coded(
+                    "CHECKS_PATH_FORBIDDEN",
+                    "command arguments point outside FORGESWARM_CHECKS_ROOT.",
+                ))
+            if violation == "CHECKS_ARG_FORBIDDEN":
                 raise StoreError(coded(
                     "CHECKS_ARG_FORBIDDEN",
-                    "sandboxed run_checks rejects inline code flags"
-                    " (-c, -e, --eval, -p, and stdin -) on python, python3,"
-                    " node, and shells. Run a script file inside"
-                    " FORGESWARM_CHECKS_ROOT. disabled is the only mode safe"
-                    " for untrusted remote donors.",
+                    "sandboxed python may only run a script file inside"
+                    " FORGESWARM_CHECKS_ROOT, or -m pytest / -m unittest."
+                    " data: URIs and other executables are rejected."
+                    " disabled is the only mode safe for untrusted remote donors.",
                 ))
 
         started = time.monotonic()

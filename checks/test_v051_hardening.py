@@ -8,6 +8,7 @@ update_task keeping a longer lease.
 from __future__ import annotations
 
 import asyncio
+import os
 import shlex
 import sqlite3
 import sys
@@ -21,7 +22,7 @@ from forgeswarm.server import create_server
 from forgeswarm.store import Store
 from forgeswarm.tools.checks import (
     _argv_points_at_secret,
-    _inline_code_forbidden,
+    _sandbox_violation,
     review_under_checks_mode,
     scrubbed_child_env,
 )
@@ -291,18 +292,45 @@ async def _sandbox(tmp_path: Path, monkeypatch) -> None:
         reopened.close()
 
 
-def test_inline_code_flags_are_classified_without_running() -> None:
-    assert _inline_code_forbidden("python3", ["python3", "-c", "print(1)"])
-    assert _inline_code_forbidden("python", ["python", "-Ic", "print(1)"])
-    assert _inline_code_forbidden("python", ["python", "-"])
-    assert _inline_code_forbidden("node", ["node", "-e", "1"])
-    assert _inline_code_forbidden("node", ["node", "--eval", "1"])
-    assert _inline_code_forbidden("node", ["node", "-p", "1"])
-    assert _inline_code_forbidden("bash", ["bash", "-c", "id"])
-    assert _inline_code_forbidden("sh", ["sh", "-c", "id"])
-    assert not _inline_code_forbidden("python", ["python", "probe.py"])
-    assert not _inline_code_forbidden("pytest", ["pytest", "-q", "test_marker.py"])
-    assert not _inline_code_forbidden("python", ["python", "--", "-c"])
+def test_sandboxed_allowlist_rejects_code_flags_without_running(tmp_path: Path) -> None:
+    root = tmp_path / "jail"
+    work = root / "work"
+    work.mkdir(parents=True)
+    script = work / "probe.py"
+    script.write_text("print(1)\n", encoding="utf-8")
+    assert _sandbox_violation("python", ["python", "-c", "print(1)"], work, str(root)) == (
+        "CHECKS_ARG_FORBIDDEN"
+    )
+    assert _sandbox_violation("python", ["python", "-"], work, str(root)) == "CHECKS_ARG_FORBIDDEN"
+    assert _sandbox_violation("python", ["python", "--", "probe.py"], work, str(root)) == (
+        "CHECKS_ARG_FORBIDDEN"
+    )
+    assert _sandbox_violation(
+        "python", ["python", "-m", "timeit", "-n", "1", "pass"], work, str(root)
+    ) == "CHECKS_ARG_FORBIDDEN"
+    for module in ("http", "pdb", "code", "venv"):
+        assert _sandbox_violation(
+            "python3", ["python3", "-m", module], work, str(root)
+        ) == "CHECKS_ARG_FORBIDDEN"
+    assert _sandbox_violation("make", ["make", "--eval=x"], work, str(root)) == "CHECKS_ARG_FORBIDDEN"
+    assert _sandbox_violation("node", ["node", "--import", "data:text/javascript,1"], work, str(root)) == (
+        "CHECKS_ARG_FORBIDDEN"
+    )
+    assert _sandbox_violation("npx", ["npx", "--yes", "node", "-e", "1"], work, str(root)) == (
+        "CHECKS_ARG_FORBIDDEN"
+    )
+    assert _sandbox_violation("npm", ["npm", "exec", "--", "node", "-e", "1"], work, str(root)) == (
+        "CHECKS_ARG_FORBIDDEN"
+    )
+    assert _sandbox_violation("python", ["python", str(script)], work, str(root)) is None
+    assert _sandbox_violation(
+        "python3", ["python3", "-m", "pytest", "-q"], work, str(root)
+    ) is None
+    assert _sandbox_violation(
+        "python3", ["python3", "-m", "unittest", "probe"], work, str(root)
+    ) is None
+    assert _sandbox_violation("pytest", ["pytest", "-q", "test_marker.py"], work, str(root)) is None
+    assert _sandbox_violation("ruff", ["ruff", "check", "probe.py"], work, str(root)) is None
 
 
 def test_sandboxed_mode_rejects_inline_code_and_runs_repo_checks(
@@ -381,6 +409,115 @@ async def _sandbox_inline(tmp_path: Path, monkeypatch) -> None:
     finally:
         conn.close()
     assert count is not None and count[0] >= 1
+
+
+def _put_tool_on_path(monkeypatch: pytest.MonkeyPatch, name: str) -> None:
+    import shutil
+
+    if shutil.which(name):
+        return
+    extra = Path.home() / ".local" / "bin"
+    if not (extra / name).exists():
+        return
+    monkeypatch.setenv("PATH", str(extra) + os.pathsep + os.environ.get("PATH", ""))
+
+
+def test_sandboxed_allowlist_blocks_round2_bypasses(tmp_path: Path, monkeypatch) -> None:
+    asyncio.run(_sandbox_allowlist(tmp_path, monkeypatch))
+
+
+async def _sandbox_allowlist(tmp_path: Path, monkeypatch) -> None:
+    import shutil
+
+    root = tmp_path / "jail"
+    work = root / "work"
+    work.mkdir(parents=True)
+    (work / "probe.py").write_text("print('script-ok')\n", encoding="utf-8")
+    (work / "clean.py").write_text("value = 1\n", encoding="utf-8")
+    (work / "test_marker.py").write_text(
+        "def test_marker():\n    assert True\n",
+        encoding="utf-8",
+    )
+    _put_tool_on_path(monkeypatch, "ruff")
+    _put_tool_on_path(monkeypatch, "pytest")
+    monkeypatch.setenv("FORGESWARM_CHECKS_MODE", "sandboxed")
+    monkeypatch.setenv("FORGESWARM_CHECKS_ROOT", str(root))
+    monkeypatch.delenv("FORGESWARM_FEDERATION_MODE", raising=False)
+    assert shutil.which("python3"), "python3 is required for the sandboxed allowlist test"
+    assert shutil.which("ruff"), "ruff is required for the sandboxed allowlist test"
+    db = tmp_path / "allow.db"
+    server = create_server(db_path=db)
+    from mcp.shared.memory import create_connected_server_and_client_session
+
+    blocked_commands = [
+        "python -m timeit -n 1 -s 'print(\"PWNED-TIMEIT\")' pass",
+        "make -f /dev/null --eval='$(info PWNED-MAKE)' -q all",
+        "node --import 'data:text/javascript,console.log(\"PWNED-IMPORT\")' /dev/null",
+        "npx --yes node -e 'console.log(\"PWNED-NPX\")'",
+        "npm exec -- node -e 'console.log(\"PWNED-NPM\")'",
+    ]
+    async with create_connected_server_and_client_session(server._mcp_server) as session:
+        task_id = await _prepare(session)
+        script = await _call(
+            session,
+            "run_checks",
+            task_id=task_id,
+            command="python3 probe.py",
+            cwd=str(work),
+            agent_id="impl-1",
+        )
+        assert script["passed"] is True
+        assert "script-ok" in script["stdout"]
+        module = await _call(
+            session,
+            "run_checks",
+            task_id=task_id,
+            command="python3 -m pytest -q --noconftest test_marker.py",
+            cwd=str(work),
+            agent_id="impl-1",
+        )
+        assert module["passed"] is True
+        if shutil.which("pytest"):
+            direct = await _call(
+                session,
+                "run_checks",
+                task_id=task_id,
+                command="pytest -q --noconftest test_marker.py",
+                cwd=str(work),
+                agent_id="impl-1",
+            )
+            assert direct["passed"] is True
+        lint = await _call(
+            session,
+            "run_checks",
+            task_id=task_id,
+            command="ruff check clean.py",
+            cwd=str(work),
+            agent_id="impl-1",
+        )
+        assert lint["passed"] is True
+        for command in blocked_commands:
+            blocked = await session.call_tool(
+                "run_checks",
+                {
+                    "task_id": task_id,
+                    "command": command,
+                    "cwd": str(work),
+                    "agent_id": "impl-1",
+                },
+            )
+            assert blocked.isError, command
+            text = blocked.content[0].text
+            assert "CHECKS_ARG_FORBIDDEN" in text, text
+            assert "PWNED" not in text
+    conn = sqlite3.connect(db)
+    try:
+        count = conn.execute(
+            "SELECT n FROM federation_rejections WHERE code='CHECKS_ARG_FORBIDDEN'"
+        ).fetchone()
+    finally:
+        conn.close()
+    assert count is not None and count[0] >= len(blocked_commands)
 
 
 def test_disabled_mode_blocks_workers_and_still_accepts_review(tmp_path: Path, monkeypatch) -> None:
