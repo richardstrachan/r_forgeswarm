@@ -1,6 +1,6 @@
 [project]
 name = "forgeswarm"
-version = "0.5.0"
+version = "0.5.1"
 description = "MCP server for multi-agent software engineering: shared task board, shared context, and enforced plan/implement/review/iterate loops."
 readme = "README.md"
 license = { text = "MIT" }

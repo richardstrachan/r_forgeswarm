@@ -20,6 +20,7 @@ from pathlib import Path
 
 from mcp.server.fastmcp import FastMCP
 
+from ..limits import coded
 from ..store import Store, StoreError
 
 ALLOWED_COMMANDS = {
@@ -37,10 +38,59 @@ MAX_TIMEOUT = 600
 # variables or Python cannot start; they are not credentials.
 _CHILD_ENV_KEYS = ("PATH", "HOME", "LANG", "LC_ALL", "TMPDIR")
 _WINDOWS_ENV_KEYS = ("SYSTEMROOT", "WINDIR", "PATHEXT", "COMSPEC", "TEMP", "TMP")
+_CHECKS_MODES = ("local", "sandboxed", "disabled")
+# Named explicitly, and also covered by the FORGESWARM_* prefix strip.
+_SECRET_ENV_KEYS = (
+    "FORGESWARM_STEER_TOKEN",
+    "FORGESWARM_STEER_TOKEN_FILE",
+    "FORGESWARM_FEDERATION_KEY_FILE",
+)
+_SECRET_FILE_ENV = ("FORGESWARM_FEDERATION_KEY_FILE", "FORGESWARM_STEER_TOKEN_FILE")
+
+
+class ChecksConfigError(Exception):
+    """Startup failure. ``line`` is the first stderr line (a stable code)."""
+
+    def __init__(self, line: str) -> None:
+        self.line = line
+        super().__init__(line)
+
+
+def validate_checks_config() -> str:
+    """Return the checks mode. Unknown values and a missing sandbox root fail closed."""
+    mode = os.environ.get("FORGESWARM_CHECKS_MODE", "local")
+    if mode not in _CHECKS_MODES:
+        raise ChecksConfigError("CONFIG_INVALID")
+    if mode == "sandboxed":
+        root = os.environ.get("FORGESWARM_CHECKS_ROOT", "")
+        if not root or not os.path.isdir(root):
+            raise ChecksConfigError("CHECKS_ROOT_MISSING")
+    return mode
+
+
+def review_under_checks_mode() -> str:
+    """How ``submit_for_review`` interacts with ``FORGESWARM_CHECKS_MODE``.
+
+    Submission does not execute a command, so it stays allowed in every mode,
+    including ``disabled``. ``disabled`` rejects ``run_checks`` from callers
+    that are not the steward bearer. ``approve`` and ``complete_task`` still
+    require a passing check; a steward records that pass by calling
+    ``run_checks``. An invalid mode does not block submission — startup already
+    refuses to boot — and this returns ``"invalid"`` so the call site can log
+    the policy without raising.
+    """
+    try:
+        return validate_checks_config()
+    except ChecksConfigError:
+        return "invalid"
 
 
 def scrubbed_child_env() -> dict[str, str]:
-    """Environment passed to verification commands."""
+    """Environment passed to verification commands.
+
+    Allowlist first, then unconditionally drop every ``FORGESWARM_*`` variable
+    so a future allowlist entry cannot leak the steer token or the federation key.
+    """
     env = {key: os.environ[key] for key in _CHILD_ENV_KEYS if os.environ.get(key)}
     if os.name == "nt":
         for key in _WINDOWS_ENV_KEYS:
@@ -50,7 +100,70 @@ def scrubbed_child_env() -> dict[str, str]:
             env["TMPDIR"] = env.get("TEMP") or env.get("TMP") or ""
             if not env["TMPDIR"]:
                 env.pop("TMPDIR", None)
+    for key in list(env):
+        upper = key.upper()
+        if upper.startswith("FORGESWARM_") or upper in _SECRET_ENV_KEYS:
+            env.pop(key, None)
     return env
+
+
+def _caller_is_steward() -> bool:
+    from ..federation import principal_now
+
+    return principal_now() == "@steward"
+
+
+def _cwd_inside_root(root: str, cwd: str) -> bool:
+    """True when ``realpath(cwd)`` is the checks root or a directory inside it.
+
+    ``..`` and symlink escapes resolve outside the root and return False.
+    The root directory itself is an allowed cwd.
+    """
+    real_root = os.path.realpath(root)
+    real_cwd = os.path.realpath(cwd)
+    try:
+        common = os.path.commonpath([real_root, real_cwd])
+    except ValueError:
+        return False
+    return os.path.normcase(common) == os.path.normcase(real_root)
+
+
+def _secret_file_targets() -> list[str]:
+    targets: list[str] = []
+    for name in _SECRET_FILE_ENV:
+        raw = os.environ.get(name)
+        if not raw:
+            continue
+        targets.append(raw)
+        try:
+            targets.append(os.path.realpath(raw))
+        except OSError:
+            continue
+    return targets
+
+
+def _argv_points_at_secret(argv: list[str], workdir: Path) -> bool:
+    """True when an argument names a configured hub secret file."""
+    secrets = _secret_file_targets()
+    if not secrets:
+        return False
+    real_secrets = set()
+    for item in secrets:
+        try:
+            real_secrets.add(os.path.realpath(item))
+        except OSError:
+            continue
+    for arg in argv:
+        for item in secrets:
+            if item and item in arg:
+                return True
+        candidate = arg if os.path.isabs(arg) else str(workdir / arg)
+        try:
+            if os.path.realpath(candidate) in real_secrets:
+                return True
+        except OSError:
+            continue
+    return False
 
 
 def _truncate(text: str) -> str:
@@ -145,7 +258,26 @@ def register(mcp: FastMCP, store: Store) -> None:
         The command runs without a shell (no pipes/redirects), with a hard
         timeout, and the result is recorded on the task as review evidence.
         Include the relevant output in your submit_for_review content.
+
+        ``FORGESWARM_CHECKS_MODE`` is ``local`` (default), ``sandboxed``, or
+        ``disabled``. ``disabled`` rejects non-steward callers with
+        ``CHECKS_DISABLED``; a steward bearer may still run checks.
+        ``sandboxed`` keeps the cwd inside ``FORGESWARM_CHECKS_ROOT``.
+        Every mode strips ``FORGESWARM_*`` from the child environment.
+        ``submit_for_review`` stays available when checks are disabled; approve
+        still needs a passing check, which the steward can record.
         """
+        try:
+            mode = validate_checks_config()
+        except ChecksConfigError as exc:
+            raise StoreError(coded(exc.line, "run_checks configuration rejected")) from exc
+        if mode == "disabled" and not _caller_is_steward():
+            raise StoreError(coded(
+                "CHECKS_DISABLED",
+                "run_checks is disabled for non-steward callers."
+                " submit_for_review is still accepted; approve and complete_task"
+                " need a passing check recorded by a steward.",
+            ))
         timeout_seconds = min(max(1, timeout_seconds), MAX_TIMEOUT)
         if "\x00" in command or "\n" in command or "\r" in command:
             raise StoreError("Command contains a forbidden control character.")
@@ -174,6 +306,18 @@ def register(mcp: FastMCP, store: Store) -> None:
         workdir = Path(cwd).resolve()
         if not workdir.is_dir():
             raise StoreError(f"cwd '{cwd}' is not a directory.")
+        if mode == "sandboxed":
+            root = os.environ.get("FORGESWARM_CHECKS_ROOT", "")
+            if not _cwd_inside_root(root, cwd):
+                raise StoreError(coded(
+                    "CHECKS_CWD_FORBIDDEN",
+                    "cwd is outside FORGESWARM_CHECKS_ROOT.",
+                ))
+            if _argv_points_at_secret(argv, workdir):
+                raise StoreError(coded(
+                    "CHECKS_PATH_FORBIDDEN",
+                    "command arguments point at a hub secret file.",
+                ))
 
         started = time.monotonic()
         try:

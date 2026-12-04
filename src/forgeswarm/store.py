@@ -744,7 +744,11 @@ class Store:
                 "update_task only moves between 'claimed' and 'in_progress'."
                 " Use submit_for_review or complete_task to finish a task."
             )
-        lease = _lease_until(lease_seconds)
+        # Preserve a longer remaining lease. Renewing a 3600s claim must not
+        # shrink it to now + the 900s default. new_exp = max(existing, now+ttl).
+        renewal = _lease_until(lease_seconds)
+        existing_exp = task.lease_expires_at
+        lease = existing_exp if existing_exp and existing_exp > renewal else renewal
         with self._immediate():
             self._conn.execute(
                 "UPDATE tasks SET status=COALESCE(?, status), lease_expires_at=?, updated_at=?"
